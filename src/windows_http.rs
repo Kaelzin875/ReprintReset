@@ -12,6 +12,11 @@ const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
+const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
+const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
 
 #[link(name = "winhttp")]
 extern "system" {
@@ -52,6 +57,19 @@ extern "system" {
     ) -> i32;
     fn WinHttpReadData(request: Handle, buffer: *mut u8, buffer_len: u32, read: *mut u32) -> i32;
     fn WinHttpCloseHandle(handle: Handle) -> i32;
+    fn WinHttpSetOption(
+        handle: Handle,
+        option: u32,
+        buffer: *mut std::ffi::c_void,
+        buffer_len: u32,
+    ) -> i32;
+    fn WinHttpSetTimeouts(
+        handle: Handle,
+        resolve: i32,
+        connect: i32,
+        send: i32,
+        receive: i32,
+    ) -> i32;
     fn GetLastError() -> i32;
 }
 
@@ -69,6 +87,26 @@ impl Drop for OwnedHandle {
 }
 
 pub fn get(url: &str) -> Result<Vec<u8>, String> {
+    // O download de asset do GitHub redireciona para outro host e às vezes a
+    // primeira resposta vem inválida (erro 12152); tenta de novo antes de desistir.
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match get_once(url) {
+            Ok(body) => return Ok(body),
+            Err(e) => {
+                last_err = e;
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "não consegui baixar a atualização do GitHub ({last_err}). Confira a internet e tente de novo."
+    ))
+}
+
+fn get_once(url: &str) -> Result<Vec<u8>, String> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "atualização só aceita HTTPS".to_string())?;
@@ -90,6 +128,14 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
         if session.0.is_null() {
             return Err(format!("WinHttpOpen falhou ({})", GetLastError()));
         }
+        let protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            &protocols as *const u32 as *mut std::ffi::c_void,
+            4,
+        );
+        WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000);
         let connect = OwnedHandle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0));
         if connect.0.is_null() {
             return Err(format!("WinHttpConnect falhou ({})", GetLastError()));
@@ -106,7 +152,18 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
         if request.0.is_null() {
             return Err(format!("WinHttpOpenRequest falhou ({})", GetLastError()));
         }
-        let headers = wide("Accept: application/vnd.github+json\r\n");
+        let redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            &redirect as *const u32 as *mut std::ffi::c_void,
+            4,
+        );
+        let headers = if host == "api.github.com" {
+            wide("Accept: application/vnd.github+json\r\n")
+        } else {
+            wide("Accept: */*\r\n")
+        };
         if WinHttpSendRequest(
             request.0,
             headers.as_ptr(),
