@@ -112,6 +112,11 @@ fn wait_for(
             ));
             Ok(outcome)
         }
+        WaitOutcome::NotStarted => Err(format!(
+            "A impressora não iniciou \"{what}\": ela ficou pronta o tempo todo, então o comando foi ignorado e nada foi executado. \
+             Isso pode acontecer com limpeza seletiva (preto/coloridas) em modelo que não respeita o grupo. \
+             Confira o Registro e, se for testar de novo, use Todas as cores na sua impressora de bancada."
+        )),
         WaitOutcome::Error => Err(format!(
             "A impressora informou: {}. O processo foi interrompido.",
             last.map(|s| s.text()).unwrap_or_default()

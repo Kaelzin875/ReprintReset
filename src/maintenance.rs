@@ -274,6 +274,9 @@ pub fn parse_status(r: &[u8]) -> Option<PrinterState> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
     Finished,
+    /// A impressora ficou pronta o tempo todo: o comando foi ignorado
+    /// (visto na L355 com limpeza só das coloridas) e nada foi executado.
+    NotStarted,
     Unknown,
     Error,
     Timeout,
@@ -374,9 +377,13 @@ where
                     ready_streak = 0;
                 } else if st.ready() {
                     ready_streak += 1;
-                    if ready_streak >= 2 && (saw_working || start.elapsed() >= config.min_cleaning)
-                    {
+                    if ready_streak >= 2 && saw_working {
                         return (WaitOutcome::Finished, Some(st), start.elapsed());
+                    }
+                    // Pronta desde o início até passar o tempo mínimo: o
+                    // comando não pegou. Não fingir que concluiu.
+                    if ready_streak >= 2 && start.elapsed() >= config.min_cleaning {
+                        return (WaitOutcome::NotStarted, Some(st), start.elapsed());
                     }
                 }
                 last = Some(st);

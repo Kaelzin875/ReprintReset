@@ -85,6 +85,10 @@ Bugs achados e corrigidos durante o port:
 - Chave de escrita com bytes acima de 127 (SC-P400 e outros 13 modelos):
   como texto UTF-8 ela passava de 8 bytes e o reset sumia. Agora a chave é
   gerada como bytes, igual ao `(byte)char` do C#.
+- Limpeza ignorada pela impressora (L355 com grupo só coloridas, luz verde
+  fixa) era dada como concluída só pelo tempo mínimo. Agora, se o status
+  fica pronto o tempo todo sem nunca trabalhar, o app avisa que nada foi
+  executado e para a sequência.
 - `normalize` entrava em pânico com texto não-ASCII (fronteira de caractere).
 - Parser SNMP podia estourar índice com pacote truncado; agora confere limites.
 - Busca de modelo reconstruía a base a cada chamada; agora fica em cache.

@@ -27,6 +27,11 @@ struct FakeIo {
     sent: Vec<Vec<u8>>,
     states: VecDeque<Option<PrinterState>>,
     default_code: u8,
+    /// Depois de cada envio, a 1ª leitura mostra trabalhando (0x07) e as
+    /// seguintes pronta, como uma impressora que aceitou o comando.
+    pending_working: bool,
+    /// Simula impressora que ignora o comando (pronta o tempo todo).
+    ignore_commands: bool,
 }
 
 impl FakeIo {
@@ -62,16 +67,24 @@ impl PrinterIo for FakeIo {
         _log: &dyn Fn(String),
     ) -> Result<(), String> {
         self.sent.push(data.to_vec());
+        self.pending_working = !self.ignore_commands;
         Ok(())
     }
     fn read_status(&mut self) -> Option<PrinterState> {
-        self.states.pop_front().unwrap_or_else(|| {
-            Some(PrinterState {
-                code: self.default_code,
-                error: None,
-                cleaning_info: None,
-                raw_fields: String::new(),
-            })
+        if let Some(state) = self.states.pop_front() {
+            return state;
+        }
+        let code = if self.pending_working {
+            self.pending_working = false;
+            0x07
+        } else {
+            self.default_code
+        };
+        Some(PrinterState {
+            code,
+            error: None,
+            cleaning_info: None,
+            raw_fields: String::new(),
         })
     }
 }
@@ -396,4 +409,23 @@ fn parar_no_intervalo() {
     let outcome = run_cleaning_sequence(&mut io, &p, &fast_config(), &cancel, &mut cb).unwrap();
     assert_eq!(outcome, SequenceOutcome::Cancelled { cleanings_done: 1 });
     assert_eq!(io.ch_params().len(), 1);
+}
+
+#[test]
+fn limpeza_ignorada_nao_finge_conclusao() {
+    // L355 real: limpeza fraca só das coloridas, impressora parada com luz
+    // verde fixa. O app não pode dizer que concluiu nem encadear o teste.
+    let mut io = FakeIo {
+        ignore_commands: true,
+        ..FakeIo::ready()
+    };
+    let mut p = plan(CleaningStrength::Fraca, 1);
+    p.group = CleaningGroup::Coloridas;
+    p.nozzle_after = true;
+    let result = run_plan(&mut io, &p, true, &AtomicBool::new(false));
+    let err = result.unwrap_err();
+    assert!(err.contains("não iniciou"), "{err}");
+    assert!(err.contains("nada foi executado"), "{err}");
+    assert_eq!(io.ch_params(), vec![0x02]);
+    assert!(!io.has_cmd(b"NC"), "não encadeou teste de bicos");
 }

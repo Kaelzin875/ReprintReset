@@ -459,6 +459,10 @@ fn wait_for(
             println!("{what} terminou (levou {}).", fmt_secs(elapsed.as_secs()));
             Ok(outcome)
         }
+        WaitOutcome::NotStarted => Err(format!(
+            "A impressora não iniciou \"{what}\": ela ficou pronta o tempo todo, então o comando foi ignorado e nada foi executado. \
+             Isso pode acontecer com limpeza seletiva (preto/coloridas) em modelo que não respeita o grupo."
+        )),
         WaitOutcome::Error => Err(format!(
             "A impressora informou: {}. O processo foi interrompido.",
             last.map(|s| s.text()).unwrap_or_default()
