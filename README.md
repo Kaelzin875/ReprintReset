@@ -1,4 +1,4 @@
-# Reprint — Reprint Reset 2.0.0 (Rust)
+# Reprint — Reprint Reset 2.0.1 (Rust)
 
 Port da versão C# 1.1.1 para Rust, sem dependências externas (só a biblioteca
 padrão). Licença AGPL-3.0-or-later.
@@ -30,6 +30,12 @@ padrão). Licença AGPL-3.0-or-later.
   cabeçalho preto com faixa azul vivo e fundo claro azulado (somente cores da logo;
   bytes da logo em `src/logo_data.rs`, gerados por `tools/gen_logo.py`, embutidos
   no exe e usados como ícone da janela, sem arquivo binário no repositório).
+  Na 2.0.1 a tela inteira ganhou o mesmo acabamento: botões arredondados
+  desenhados pelo app (primário azul da logo, secundário branco com borda
+  azulada, estados hover/pressionado/desabilitado/foco), abas em pílulas,
+  cartões brancos com borda suave e sombra leve, campos com margem interna e
+  layout em escala uniforme centralizada, sem corte à direita/embaixo em
+  notebook 1366x768 maximizado.
 - Busca de rede completa: impressoras instaladas no Windows lidas do registro
   (portas Standard TCP/IP com IP/host e portas WSD via LocationInformation do
   DAFWSDProvider, somente leitura), mais descoberta SNMP por broadcast global

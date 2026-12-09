@@ -30,7 +30,7 @@ use std::ffi::OsStr;
 use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -46,8 +46,7 @@ const WS_BORDER: u32 = 0x0080_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 const WS_GROUP: u32 = 0x0002_0000;
-const BS_PUSHBUTTON: u32 = 0;
-const BS_GROUPBOX: u32 = 7;
+const BS_OWNERDRAW: u32 = 0x0B;
 const BS_AUTOCHECKBOX: u32 = 3;
 const BS_AUTORADIOBUTTON: u32 = 9;
 const SS_LEFT: u32 = 0;
@@ -66,6 +65,11 @@ const LVS_REPORT: u32 = 1;
 const LVS_SINGLESEL: u32 = 4;
 const LVS_SHOWSELALWAYS: u32 = 8;
 const PBS_SMOOTH: u32 = 1;
+const TCS_FIXEDWIDTH: u32 = 0x0400;
+const TCS_BUTTONS: u32 = 0x0100;
+const TCS_FLATBUTTONS: u32 = 0x0008;
+const TCS_HOTTRACK: u32 = 0x0040;
+const TCS_OWNERDRAWFIXED: u32 = 0x2000;
 const SW_SHOW: i32 = 5;
 const SW_HIDE: i32 = 0;
 const WM_DESTROY: u32 = 2;
@@ -79,6 +83,21 @@ const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+const WM_DRAWITEM: u32 = 0x002B;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_SETCURSOR: u32 = 0x0020;
+const GWLP_WNDPROC: i32 = -4;
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_DISABLED: u32 = 0x0004;
+const ODS_FOCUS: u32 = 0x0010;
+const ODS_HOTLIGHT: u32 = 0x0040;
+const DT_CENTER: u32 = 0x0001;
+const DT_VCENTER: u32 = 0x0004;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_END_ELLIPSIS: u32 = 0x8000;
 const WM_SETICON: u32 = 0x0080;
 const PBM_SETBARCOLOR: u32 = 0x0409;
 // Tema Reprint: somente cores da logo aprovada (preto, azul vivo #1965D2,
@@ -88,6 +107,15 @@ const COLOR_VIVID_BLUE: u32 = 0x00D2_6519; // azul vivo da logo (destaques)
 const COLOR_LIGHT_BG: u32 = 0x00F8_F3EE; // cinza azulado bem claro derivado
 const COLOR_INK_BLUE: u32 = 0x003B_2310; // azul-preto derivado para textos
 const COLOR_WHITE: u32 = 0x00FF_FFFF;
+const COLOR_BLUE_HOVER: u32 = 0x00E4_782B; // azul vivo clareado (derivado)
+const COLOR_BLUE_PRESSED: u32 = 0x00A8_4F0F; // azul vivo escurecido (derivado)
+const COLOR_BORDER: u32 = 0x00EACFB9; // borda azulada suave derivada
+const COLOR_CARD_BORDER: u32 = 0x00E3_D5C8; // borda dos cartões derivada
+const COLOR_SHADOW: u32 = 0x00F0E4D9; // sombra suave azulada derivada
+const COLOR_SECONDARY_HOVER: u32 = 0x00FC_F2EA; // fundo azulado bem claro
+const COLOR_SECONDARY_PRESSED: u32 = 0x00F8_E6D6;
+const COLOR_DISABLED_BG: u32 = 0x00F2_E6DC;
+const COLOR_DISABLED_TEXT: u32 = 0x00A3_8C7A;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
@@ -105,6 +133,8 @@ const PBM_SETPOS: u32 = 0x0402;
 const PBM_SETRANGE32: u32 = 0x0406;
 const TCM_INSERTITEMW: u32 = 0x133E;
 const TCM_GETCURSEL: u32 = 0x130B;
+const TCM_GETITEMW: u32 = 0x133C;
+const TCM_SETITEMSIZE: u32 = 0x1329;
 const TCN_SELCHANGE: i32 = -551;
 const LVM_INSERTCOLUMNW: u32 = 0x1061;
 const LVM_INSERTITEMW: u32 = 0x104D;
@@ -112,7 +142,12 @@ const LVM_SETITEMTEXTW: u32 = 0x1074;
 const LVM_DELETEALLITEMS: u32 = 0x1009;
 const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036;
 const LVS_EX_FULLROWSELECT: isize = 0x20;
-const LVS_EX_GRIDLINES: isize = 1;
+const LVM_SETBKCOLOR: u32 = 0x1001;
+const LVM_SETTEXTCOLOR: u32 = 0x1024;
+const LVM_SETTEXTBKCOLOR: u32 = 0x1026;
+const LVM_GETHEADER: u32 = 0x101F;
+const PBM_SETBKCOLOR: u32 = 0x2001;
+const EM_SETMARGINS: u32 = 0x00D3;
 const GWLP_USERDATA: i32 = -21;
 const IDOK: i32 = 1;
 const IDYES: i32 = 6;
@@ -284,6 +319,27 @@ struct IconInfo {
 }
 
 #[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: Hwnd,
+    hdc: isize,
+    rc_item: Rect,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct TrackMouseEventStruct {
+    size: u32,
+    flags: u32,
+    hwnd_track: Hwnd,
+    hover_time: u32,
+}
+
+#[repr(C)]
 struct NmHdr {
     hwnd_from: Hwnd,
     id_from: usize,
@@ -325,6 +381,7 @@ extern "system" {
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, proc: *mut std::ffi::c_void) -> usize;
     fn LoadCursorW(instance: isize, name: *const u16) -> isize;
+    fn SetCursor(cursor: isize) -> isize;
     fn GetConsoleWindow() -> Hwnd;
     fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
@@ -335,6 +392,17 @@ extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
     fn CreateIconIndirect(info: *mut IconInfo) -> isize;
+    fn CallWindowProcW(
+        proc: isize,
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: Wparam,
+        lparam: Lparam,
+    ) -> Lresult;
+    fn TrackMouseEvent(event: *mut TrackMouseEventStruct) -> i32;
+    fn IsWindowEnabled(hwnd: Hwnd) -> i32;
+    fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
+    fn DrawFocusRect(hdc: isize, rect: *const Rect) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -384,6 +452,17 @@ extern "system" {
     ) -> i32;
     fn CreateBitmap(width: i32, height: i32, planes: u32, bit_count: u32, bits: *const u8)
         -> isize;
+    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+    fn SelectObject(hdc: isize, object: isize) -> isize;
+    fn RoundRect(
+        hdc: isize,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        width: i32,
+        height: i32,
+    ) -> i32;
 }
 
 #[link(name = "comctl32")]
@@ -517,6 +596,130 @@ fn draw_logo(hdc: isize, x: i32, y: i32, size: i32) {
     }
 }
 
+/// Escala uniforme do desenho-base (980x742) para a área útil atual.
+/// Escalar igual nos dois eixos e centralizar evita corte à direita/embaixo
+/// em telas de notebook (1366x768 maximizado) e distorção dos controles.
+fn layout_transform(width: i32, height: i32) -> (f64, i32) {
+    let scale = (width as f64 / 980.0)
+        .min(height as f64 / 742.0)
+        .clamp(0.5, 1.15);
+    let offset_x = ((width as f64 - 980.0 * scale) / 2.0).round() as i32;
+    (scale, offset_x.max(0))
+}
+
+fn scaled_rect(scale: f64, offset_x: i32, x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect {
+        left: offset_x + (x as f64 * scale).round() as i32,
+        top: (y as f64 * scale).round() as i32,
+        right: offset_x + ((x + w) as f64 * scale).round() as i32,
+        bottom: ((y + h) as f64 * scale).round() as i32,
+    }
+}
+
+/// Retângulo arredondado preenchido com borda (cartões, botões e abas).
+fn draw_rounded(hdc: isize, rect: Rect, radius: i32, fill_color: u32, border: u32, width: i32) {
+    unsafe {
+        let brush = CreateSolidBrush(fill_color);
+        let pen = CreatePen(0, width, border); // PS_SOLID
+        let old_brush = SelectObject(hdc, brush);
+        let old_pen = SelectObject(hdc, pen);
+        RoundRect(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius * 2,
+            radius * 2,
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+}
+
+fn draw_card(hdc: isize, scale: f64, offset_x: i32, x: i32, y: i32, w: i32, h: i32) {
+    let radius = (10.0 * scale).round() as i32;
+    let mut shadow = scaled_rect(scale, offset_x, x, y, w, h);
+    shadow.top += 2;
+    shadow.bottom += 2;
+    draw_rounded(hdc, shadow, radius, COLOR_SHADOW, COLOR_SHADOW, 1);
+    let card = scaled_rect(scale, offset_x, x, y, w, h);
+    draw_rounded(hdc, card, radius, COLOR_WHITE, COLOR_CARD_BORDER, 1);
+}
+
+fn draw_centered_text(hdc: isize, rect: Rect, text: &str, color: u32) {
+    unsafe {
+        let f = font(-14, 600, "Segoe UI");
+        let old = SelectObject(hdc, f);
+        SetBkMode(hdc, 1); // TRANSPARENT
+        SetTextColor(hdc, color);
+        let mut r = rect;
+        r.left += 6;
+        r.right -= 6;
+        DrawTextW(
+            hdc,
+            wide(text).as_ptr(),
+            -1,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        SelectObject(hdc, old);
+        DeleteObject(f);
+    }
+}
+
+static ORIGINAL_BUTTON_PROC: AtomicIsize = AtomicIsize::new(0);
+static HOVER_BUTTON: AtomicIsize = AtomicIsize::new(0);
+
+/// Subclasse dos botões owner-draw só para hover (cursor de mão + repintura);
+/// clique/teclado continuam no procedimento original do Windows.
+extern "system" fn button_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult {
+    unsafe {
+        match msg {
+            WM_MOUSEMOVE => {
+                if HOVER_BUTTON.swap(hwnd, Ordering::Relaxed) != hwnd {
+                    let mut event = TrackMouseEventStruct {
+                        size: std::mem::size_of::<TrackMouseEventStruct>() as u32,
+                        flags: 0x2, // TME_LEAVE
+                        hwnd_track: hwnd,
+                        hover_time: 0,
+                    };
+                    TrackMouseEvent(&mut event);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if HOVER_BUTTON.swap(0, Ordering::Relaxed) == hwnd {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            WM_SETCURSOR if IsWindowEnabled(hwnd) != 0 => {
+                SetCursor(LoadCursorW(0, 32649 as *const u16)); // IDC_HAND
+                return 1;
+            }
+            _ => {}
+        }
+        CallWindowProcW(
+            ORIGINAL_BUTTON_PROC.load(Ordering::Relaxed),
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        )
+    }
+}
+
+fn subclass_button(hwnd: Hwnd) {
+    unsafe {
+        let original = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, button_proc as *const () as isize);
+        if original != 0 && ORIGINAL_BUTTON_PROC.load(Ordering::Relaxed) == 0 {
+            ORIGINAL_BUTTON_PROC.store(original, Ordering::Relaxed);
+        }
+    }
+}
+
 fn paint_window(hwnd: Hwnd) {
     unsafe {
         let mut ps = PaintStruct {
@@ -535,8 +738,8 @@ fn paint_window(hwnd: Hwnd) {
         GetClientRect(hwnd, &mut client);
         let width = (client.right - client.left).max(1);
         let height = (client.bottom - client.top).max(1);
-        let sy = height as f64 / 742.0;
-        let header_h = (64.0 * sy).round() as i32;
+        let (scale, offset_x) = layout_transform(width, height);
+        let header_h = (64.0 * scale).round() as i32;
         fill(hdc, client, COLOR_LIGHT_BG);
         fill(
             hdc,
@@ -549,7 +752,7 @@ fn paint_window(hwnd: Hwnd) {
             COLOR_BLACK,
         );
         // Faixa azul vivo (cor da logo) logo abaixo do cabeçalho preto.
-        let strip_h = (5.0 * sy).round().max(3.0) as i32;
+        let strip_h = (5.0 * scale).round().max(3.0) as i32;
         fill(
             hdc,
             Rect {
@@ -560,8 +763,20 @@ fn paint_window(hwnd: Hwnd) {
             },
             COLOR_VIVID_BLUE,
         );
-        let logo_size = (52.0 * sy).round() as i32;
-        draw_logo(hdc, 12, ((header_h - logo_size) / 2).max(2), logo_size);
+        // Cartões brancos: estado, impressora/modelo e conteúdo das abas.
+        draw_card(hdc, scale, offset_x, 12, 72, 956, 80);
+        draw_card(hdc, scale, offset_x, 12, 158, 956, 126);
+        draw_card(hdc, scale, offset_x, 12, 328, 956, 366);
+        // Barra de destaque azul ao lado do título do cartão da impressora.
+        let accent = scaled_rect(scale, offset_x, 24, 166, 4, 18);
+        fill(hdc, accent, COLOR_VIVID_BLUE);
+        let logo_size = (52.0 * scale).round() as i32;
+        draw_logo(
+            hdc,
+            offset_x + (12.0 * scale).round() as i32,
+            ((header_h - logo_size) / 2).max(2),
+            logo_size,
+        );
         EndPaint(hwnd, &ps);
     }
 }
@@ -644,6 +859,7 @@ struct Controls {
     steps: Hwnd,
     progress: Hwnd,
     status: Hwnd,
+    printer_label: Hwnd,
     rb_usb: Hwnd,
     rb_net: Hwnd,
     search: Hwnd,
@@ -731,6 +947,9 @@ struct App {
     layout: Vec<(Hwnd, i32, i32, i32, i32)>,
     deep_brush: isize,
     light_brush: isize,
+    white_brush: isize,
+    primary_buttons: Vec<Hwnd>,
+    header_buttons: Vec<Hwnd>,
 }
 
 // ---------------------------------------------------------------- transporte
@@ -961,9 +1180,14 @@ fn create(
     h: i32,
     id: i32,
 ) -> Hwnd {
+    let ex_style = if matches!(class, "EDIT" | "COMBOBOX" | "SysListView32") {
+        0x0000_0200 // WS_EX_CLIENTEDGE: borda limpa de campo
+    } else {
+        0
+    };
     unsafe {
         CreateWindowExW(
-            0,
+            ex_style,
             wide(class).as_ptr(),
             wide(text).as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
@@ -1023,21 +1247,21 @@ impl App {
             20,
             0,
         );
-        self.c.headline = mk("STATIC", "", SS_LEFT, 16, 74, 640, 28, 0);
-        self.c.steps = mk("STATIC", "", SS_RIGHT, 660, 78, 300, 22, 0);
-        self.c.next = mk("STATIC", "", SS_LEFT, 16, 102, 944, 32, 0);
-        self.c.progress = mk("msctls_progress32", "", PBS_SMOOTH, 16, 136, 944, 14, 0);
+        self.c.headline = mk("STATIC", "", SS_LEFT, 24, 78, 632, 28, 0);
+        self.c.steps = mk("STATIC", "", SS_RIGHT, 664, 82, 292, 22, 0);
+        self.c.next = mk("STATIC", "", SS_LEFT, 24, 106, 932, 30, 0);
+        self.c.progress = mk("msctls_progress32", "", PBS_SMOOTH, 24, 140, 932, 8, 0);
         unsafe {
             SendMessageW(self.c.progress, PBM_SETRANGE32, 0, 100);
         }
-        mk(
-            "BUTTON",
+        self.c.printer_label = mk(
+            "STATIC",
             "Impressora e modelo",
-            BS_GROUPBOX,
-            12,
-            156,
-            956,
-            128,
+            SS_LEFT,
+            36,
+            164,
+            320,
+            22,
             0,
         );
         self.c.rb_usb = mk(
@@ -1064,7 +1288,7 @@ impl App {
         self.c.search = mk(
             "BUTTON",
             "Procurar impressoras",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             292,
             178,
             190,
@@ -1084,7 +1308,7 @@ impl App {
         self.c.update = mk(
             "BUTTON",
             "Buscar atualização",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             802,
             178,
             150,
@@ -1105,7 +1329,7 @@ impl App {
         self.c.use_ip = mk(
             "BUTTON",
             "Usar este IP",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             260,
             212,
             120,
@@ -1116,7 +1340,7 @@ impl App {
         self.c.os_open = mk(
             "BUTTON",
             "Cadastrar cliente/OS",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             802,
             212,
             150,
@@ -1143,7 +1367,7 @@ impl App {
         self.c.help = mk(
             "BUTTON",
             "Como usar",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             772,
             16,
             90,
@@ -1153,7 +1377,7 @@ impl App {
         self.c.about = mk(
             "BUTTON",
             "Sobre",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             870,
             16,
             82,
@@ -1163,11 +1387,16 @@ impl App {
         self.c.tabs = mk(
             "SysTabControl32",
             "",
-            WS_TABSTOP,
+            WS_TABSTOP
+                | TCS_BUTTONS
+                | TCS_FLATBUTTONS
+                | TCS_HOTTRACK
+                | TCS_FIXEDWIDTH
+                | TCS_OWNERDRAWFIXED,
             12,
-            292,
+            288,
             956,
-            408,
+            40,
             ID_TABS,
         );
         for (i, label) in [
@@ -1194,6 +1423,11 @@ impl App {
             }
         }
 
+        unsafe {
+            // 4 abas de 239 = 956 (largura do cartão), sem sobra cinza.
+            SendMessageW(self.c.tabs, TCM_SETITEMSIZE, 0, (40 << 16) | 239);
+        }
+
         // Aba Almofadas
         self.c.counters = mk(
             "SysListView32",
@@ -1210,7 +1444,7 @@ impl App {
                 self.c.counters,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
                 0,
-                LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES,
+                LVS_EX_FULLROWSELECT,
             );
         }
         for (i, (label, width)) in [
@@ -1246,7 +1480,7 @@ impl App {
         self.c.read = mk(
             "BUTTON",
             "1) Ler contadores",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             684,
             332,
             268,
@@ -1256,7 +1490,7 @@ impl App {
         self.c.reset = mk(
             "BUTTON",
             "2) Zerar contadores",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             684,
             376,
             268,
@@ -1266,7 +1500,7 @@ impl App {
         self.c.save = mk(
             "BUTTON",
             "Salvar leitura",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             684,
             428,
             268,
@@ -1276,7 +1510,7 @@ impl App {
         self.c.restore = mk(
             "BUTTON",
             "Restaurar backup...",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             684,
             468,
             268,
@@ -1286,7 +1520,7 @@ impl App {
         self.c.dump = mk(
             "BUTTON",
             "Salvar dump da EEPROM",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             684,
             508,
             268,
@@ -1296,7 +1530,7 @@ impl App {
         self.c.ink = mk(
             "BUTTON",
             "Resetar níveis de tinta...",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             684,
             548,
             268,
@@ -1306,7 +1540,7 @@ impl App {
         self.c.folder = mk(
             "BUTTON",
             "Abrir pasta de backups",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             684,
             588,
             268,
@@ -1328,7 +1562,7 @@ impl App {
         self.c.nozzle = mk(
             "BUTTON",
             "Imprimir teste de bicos",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             24,
             332,
             230,
@@ -1376,7 +1610,7 @@ impl App {
         self.c.clean = mk(
             "BUTTON",
             "Limpar cabeça (1 vez)",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             802,
             380,
             150,
@@ -1450,7 +1684,7 @@ impl App {
         self.c.auto = mk(
             "BUTTON",
             "Iniciar limpezas automáticas",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             24,
             522,
             280,
@@ -1460,7 +1694,7 @@ impl App {
         self.c.stop = mk(
             "BUTTON",
             "Parar",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             316,
             522,
             110,
@@ -1481,7 +1715,7 @@ impl App {
         self.c.notify_save = mk(
             "BUTTON",
             "Salvar notificação",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             412,
             592,
             170,
@@ -1491,7 +1725,7 @@ impl App {
         self.c.notify_test = mk(
             "BUTTON",
             "Testar notificação",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             590,
             592,
             170,
@@ -1711,7 +1945,7 @@ impl App {
         self.c.os_save = mk(
             "BUTTON",
             "Salvar OS",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             24,
             632,
             140,
@@ -1721,7 +1955,7 @@ impl App {
         self.c.os_register = mk(
             "BUTTON",
             "Cadastrar cliente/dispositivo",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             170,
             632,
             190,
@@ -1731,7 +1965,7 @@ impl App {
         self.c.os_clear = mk(
             "BUTTON",
             "Limpar",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             366,
             632,
             88,
@@ -1754,7 +1988,7 @@ impl App {
         self.c.os_search = mk(
             "BUTTON",
             "Buscar",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             828,
             394,
             124,
@@ -1774,7 +2008,7 @@ impl App {
         self.c.os_history = mk(
             "BUTTON",
             "Histórico do dispositivo",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             478,
             632,
             220,
@@ -1784,7 +2018,7 @@ impl App {
         self.c.os_list = mk(
             "BUTTON",
             "Listar todas",
-            BS_PUSHBUTTON | WS_TABSTOP,
+            BS_OWNERDRAW | WS_TABSTOP,
             704,
             632,
             150,
@@ -1850,17 +2084,99 @@ impl App {
         unsafe { SendMessageW(self.c.subtitle, WM_SETFONT, subtitle_font as Wparam, 1) };
         let tab_font = font(-14, 600, "Segoe UI");
         unsafe { SendMessageW(self.c.tabs, WM_SETFONT, tab_font as Wparam, 1) };
-        let primary_font = font(-14, 600, "Segoe UI");
-        for hwnd in [
+        // Botões owner-draw: primários azuis, secundários brancos e os do
+        // cabeçalho com contorno branco; todos com hover via subclasse.
+        self.primary_buttons = vec![
             self.c.search,
+            self.c.use_ip,
+            self.c.os_open,
             self.c.read,
             self.c.reset,
+            self.c.nozzle,
             self.c.clean,
             self.c.auto,
-            self.c.os_open,
             self.c.os_save,
+            self.c.os_register,
+            self.c.os_search,
+            self.c.notify_save,
+        ];
+        self.header_buttons = vec![self.c.help, self.c.about];
+        let button_font = font(-14, 600, "Segoe UI");
+        for hwnd in [
+            self.c.search,
+            self.c.use_ip,
+            self.c.update,
+            self.c.os_open,
+            self.c.help,
+            self.c.about,
+            self.c.read,
+            self.c.reset,
+            self.c.save,
+            self.c.restore,
+            self.c.dump,
+            self.c.ink,
+            self.c.folder,
+            self.c.nozzle,
+            self.c.clean,
+            self.c.auto,
+            self.c.stop,
+            self.c.notify_save,
+            self.c.notify_test,
+            self.c.os_save,
+            self.c.os_register,
+            self.c.os_clear,
+            self.c.os_search,
+            self.c.os_history,
+            self.c.os_list,
         ] {
-            unsafe { SendMessageW(hwnd, WM_SETFONT, primary_font as Wparam, 1) };
+            unsafe { SendMessageW(hwnd, WM_SETFONT, button_font as Wparam, 1) };
+            subclass_button(hwnd);
+        }
+        let section_font = font(-15, 600, "Segoe UI");
+        unsafe { SendMessageW(self.c.printer_label, WM_SETFONT, section_font as Wparam, 1) };
+        // Margem interna dos campos de texto.
+        for hwnd in [
+            self.c.ip,
+            self.c.count,
+            self.c.min,
+            self.c.max,
+            self.c.notify_token,
+            self.c.notify_chat_id,
+            self.c.notify_message,
+            self.c.os_customer,
+            self.c.os_phone,
+            self.c.os_code,
+            self.c.os_serial,
+            self.c.os_description,
+            self.c.os_defect,
+            self.c.os_service,
+            self.c.os_value,
+            self.c.os_notes,
+            self.c.os_search_text,
+            self.c.os_results,
+            self.c.log,
+        ] {
+            unsafe { SendMessageW(hwnd, EM_SETMARGINS, 0x3, (6 << 16) | 6) };
+        }
+        // Lista de contadores branca, sem grade, texto azul-preto.
+        unsafe {
+            SendMessageW(self.c.counters, LVM_SETBKCOLOR, 0, COLOR_WHITE as Lparam);
+            SendMessageW(
+                self.c.counters,
+                LVM_SETTEXTBKCOLOR,
+                0,
+                COLOR_WHITE as Lparam,
+            );
+            SendMessageW(
+                self.c.counters,
+                LVM_SETTEXTCOLOR,
+                0,
+                COLOR_INK_BLUE as Lparam,
+            );
+            let header = SendMessageW(self.c.counters, LVM_GETHEADER, 0, 0) as Hwnd;
+            if header != 0 {
+                SendMessageW(header, WM_SETFONT, button_font as Wparam, 1);
+            }
         }
         unsafe {
             SendMessageW(
@@ -1869,13 +2185,19 @@ impl App {
                 0,
                 COLOR_VIVID_BLUE as Lparam,
             );
+            SendMessageW(
+                self.c.progress,
+                PBM_SETBKCOLOR,
+                0,
+                COLOR_SECONDARY_PRESSED as Lparam,
+            );
         }
         let headline_font = font(-20, 700, "Segoe UI");
         unsafe { SendMessageW(self.c.headline, WM_SETFONT, headline_font as Wparam, 1) };
         let log_font = font(-13, 400, "Consolas");
         unsafe { SendMessageW(self.c.log, WM_SETFONT, log_font as Wparam, 1) };
         // Tema visual do Windows nos controles comuns (sem manifesto).
-        for hwnd in [self.c.tabs, self.c.counters, self.c.progress] {
+        for hwnd in [self.c.counters, self.c.progress] {
             unsafe { SetWindowTheme(hwnd, wide("Explorer").as_ptr(), std::ptr::null()) };
         }
         let customer_font = font(-17, 700, "Segoe UI");
@@ -1906,26 +2228,147 @@ impl App {
         show(self.c.log, index == 3);
     }
 
-    /// Redimensiona proporcionalmente a partir do tamanho original
-    /// (980x742 de área útil), sem deixar a janela menor que o mínimo.
+    /// Escala uniforme a partir do desenho-base (980x742), centralizando:
+    /// nada é cortado à direita/embaixo em 1366x768 maximizado nem distorce
+    /// ao maximizar; sobra vira margem do fundo claro.
     fn layout_controls(&mut self, width: i32, height: i32) {
         if self.layout.is_empty() || width <= 0 || height <= 0 {
             return;
         }
-        let sx = width as f64 / 980.0;
-        let sy = height as f64 / 742.0;
+        let (scale, offset_x) = layout_transform(width, height);
         for (hwnd, x, y, w, h) in &self.layout {
+            let rect = scaled_rect(scale, offset_x, *x, *y, *w, *h);
             unsafe {
                 MoveWindow(
                     *hwnd,
-                    (*x as f64 * sx).round() as i32,
-                    (*y as f64 * sy).round() as i32,
-                    ((*w as f64 * sx).round() as i32).max(8),
-                    ((*h as f64 * sy).round() as i32).max(8),
+                    rect.left,
+                    rect.top,
+                    (rect.right - rect.left).max(8),
+                    (rect.bottom - rect.top).max(8),
                     1,
                 );
             }
         }
+    }
+
+    /// Botão owner-draw arredondado: primário azul da logo, secundário
+    /// branco com borda azulada, cabeçalho com contorno branco no preto.
+    fn draw_button(&self, item: &DrawItemStruct) {
+        let hwnd = item.hwnd_item;
+        let hdc = item.hdc;
+        let rect = item.rc_item;
+        let disabled = item.item_state & ODS_DISABLED != 0;
+        let pressed = item.item_state & ODS_SELECTED != 0;
+        let focused = item.item_state & ODS_FOCUS != 0;
+        let hover =
+            item.item_state & ODS_HOTLIGHT != 0 || HOVER_BUTTON.load(Ordering::Relaxed) == hwnd;
+        let primary = self.primary_buttons.contains(&hwnd);
+        let header = self.header_buttons.contains(&hwnd);
+        fill(hdc, rect, if header { COLOR_BLACK } else { COLOR_WHITE });
+        let (fill_color, border, text_color) = if disabled {
+            (COLOR_DISABLED_BG, COLOR_BORDER, COLOR_DISABLED_TEXT)
+        } else if header {
+            if pressed {
+                (COLOR_BLUE_PRESSED, COLOR_BLUE_PRESSED, COLOR_WHITE)
+            } else if hover {
+                (COLOR_VIVID_BLUE, COLOR_VIVID_BLUE, COLOR_WHITE)
+            } else {
+                (COLOR_BLACK, COLOR_BORDER, COLOR_WHITE)
+            }
+        } else if primary {
+            if pressed {
+                (COLOR_BLUE_PRESSED, COLOR_BLUE_PRESSED, COLOR_WHITE)
+            } else if hover {
+                (COLOR_BLUE_HOVER, COLOR_BLUE_HOVER, COLOR_WHITE)
+            } else {
+                (COLOR_VIVID_BLUE, COLOR_VIVID_BLUE, COLOR_WHITE)
+            }
+        } else if pressed {
+            (COLOR_SECONDARY_PRESSED, COLOR_VIVID_BLUE, COLOR_INK_BLUE)
+        } else if hover {
+            (COLOR_SECONDARY_HOVER, COLOR_VIVID_BLUE, COLOR_INK_BLUE)
+        } else {
+            (COLOR_WHITE, COLOR_BORDER, COLOR_INK_BLUE)
+        };
+        let inner = Rect {
+            left: rect.left + 1,
+            top: rect.top + 1,
+            right: rect.right - 1,
+            bottom: rect.bottom - 1,
+        };
+        let radius = ((rect.bottom - rect.top) / 3).clamp(4, 9);
+        draw_rounded(
+            hdc,
+            inner,
+            radius,
+            fill_color,
+            if focused && !disabled {
+                COLOR_VIVID_BLUE
+            } else {
+                border
+            },
+            if focused && !disabled { 2 } else { 1 },
+        );
+        draw_centered_text(hdc, inner, &get_text(hwnd), text_color);
+        if focused && !disabled {
+            let focus = Rect {
+                left: inner.left + 4,
+                top: inner.top + 4,
+                right: inner.right - 4,
+                bottom: inner.bottom - 4,
+            };
+            unsafe {
+                SetTextColor(hdc, text_color);
+                DrawFocusRect(hdc, &focus);
+            }
+        }
+    }
+
+    /// Aba em pílula: selecionada azul da logo, demais brancas com borda.
+    fn draw_tab(&self, item: &DrawItemStruct) {
+        let hdc = item.hdc;
+        let rect = item.rc_item;
+        fill(hdc, rect, COLOR_LIGHT_BG);
+        let selected =
+            unsafe { SendMessageW(self.c.tabs, TCM_GETCURSEL, 0, 0) } == item.item_id as Lresult;
+        let hover = item.item_state & ODS_HOTLIGHT != 0;
+        let mut text = vec![0u16; 128];
+        let mut tc = TcItemW {
+            mask: 1, // TCIF_TEXT
+            state: 0,
+            state_mask: 0,
+            text: text.as_mut_ptr(),
+            text_max: text.len() as i32,
+            image: -1,
+            lparam: 0,
+        };
+        unsafe {
+            SendMessageW(
+                self.c.tabs,
+                TCM_GETITEMW,
+                item.item_id as Wparam,
+                &mut tc as *mut _ as Lparam,
+            );
+        }
+        let len = text.iter().position(|&c| c == 0).unwrap_or(0);
+        let label = std::ffi::OsString::from_wide(&text[..len])
+            .to_string_lossy()
+            .to_string();
+        let inner = Rect {
+            left: rect.left + 3,
+            top: rect.top + 3,
+            right: rect.right - 3,
+            bottom: rect.bottom - 3,
+        };
+        let (fill_color, border, text_color) = if selected {
+            (COLOR_VIVID_BLUE, COLOR_VIVID_BLUE, COLOR_WHITE)
+        } else if hover {
+            (COLOR_SECONDARY_HOVER, COLOR_VIVID_BLUE, COLOR_INK_BLUE)
+        } else {
+            (COLOR_WHITE, COLOR_BORDER, COLOR_INK_BLUE)
+        };
+        draw_rounded(hdc, inner, 9, fill_color, border, 1);
+        draw_centered_text(hdc, inner, &label, text_color);
     }
 }
 
@@ -3463,7 +3906,7 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam
                     paint_window(hwnd);
                     return 0;
                 }
-                WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                     let hdc = wparam as isize;
                     let control = lparam as Hwnd;
                     if control == app.c.title || control == app.c.subtitle {
@@ -3471,9 +3914,29 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam
                         SetTextColor(hdc, COLOR_WHITE);
                         return app.deep_brush as Lresult;
                     }
+                    // Rótulos, radios e checkboxes vivem sobre os cartões
+                    // brancos; só a barra de status fica no fundo claro.
                     SetBkMode(hdc, 1);
-                    SetTextColor(hdc, COLOR_INK_BLUE);
-                    return app.light_brush as Lresult;
+                    if IsWindowEnabled(control) == 0 {
+                        SetTextColor(hdc, COLOR_DISABLED_TEXT);
+                    } else if control == app.c.printer_label {
+                        SetTextColor(hdc, COLOR_VIVID_BLUE);
+                    } else {
+                        SetTextColor(hdc, COLOR_INK_BLUE);
+                    }
+                    if control == app.c.status {
+                        return app.light_brush as Lresult;
+                    }
+                    return app.white_brush as Lresult;
+                }
+                WM_DRAWITEM => {
+                    let item = &*(lparam as *const DrawItemStruct);
+                    if item.hwnd_item == app.c.tabs {
+                        app.draw_tab(item);
+                    } else {
+                        app.draw_button(item);
+                    }
+                    return 1;
                 }
                 WM_COMMAND => {
                     let id = (wparam & 0xFFFF) as i32;
@@ -3499,8 +3962,8 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam
                 WM_GETMINMAXINFO => {
                     // MINMAXINFO: ptMinTrackSize fica nos deslocamentos 24/28.
                     let info = lparam as *mut i32;
-                    *info.add(6) = 820;
-                    *info.add(7) = 640;
+                    *info.add(6) = 860;
+                    *info.add(7) = 620;
                     return 0;
                 }
                 WM_TIMER => {
@@ -3582,8 +4045,8 @@ pub fn run() -> Result<(), String> {
             WS_OVERLAPPEDWINDOW,
             10,
             10,
-            960,
-            740,
+            1000,
+            760,
             0,
             0,
             GetModuleHandleW(std::ptr::null()),
@@ -3608,6 +4071,9 @@ pub fn run() -> Result<(), String> {
             layout: Vec::new(),
             deep_brush: brush(COLOR_BLACK),
             light_brush: brush(COLOR_LIGHT_BG),
+            white_brush: brush(COLOR_WHITE),
+            primary_buttons: Vec::new(),
+            header_buttons: Vec::new(),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
         if logo_icon != 0 {
@@ -3615,6 +4081,10 @@ pub fn run() -> Result<(), String> {
             SendMessageW(hwnd, WM_SETICON, 0, logo_icon as Lparam);
         }
         app.create_controls();
+        // Aplica já a escala uniforme ao tamanho inicial (sem esperar resize).
+        let mut client = Rect::default();
+        GetClientRect(hwnd, &mut client);
+        app.layout_controls(client.right - client.left, client.bottom - client.top);
         app.refresh();
         app.log(&format!(
             "Base de modelos: {} modelos conhecidos, {} com reset disponível.",
