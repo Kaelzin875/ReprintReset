@@ -10,6 +10,8 @@ pub mod d4;
 pub mod discovery;
 pub mod epson;
 pub mod gui_state;
+#[cfg(windows)]
+mod logo_data;
 pub mod maintenance;
 pub mod modeldb;
 mod modeldb_generated;

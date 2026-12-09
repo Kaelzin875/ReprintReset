@@ -1,4 +1,4 @@
-# Reprint Reset — versão em Rust (teste)
+# Reprint — Reprint Reset 2.0.0 (Rust)
 
 Port da versão C# 1.1.1 para Rust, sem dependências externas (só a biblioteca
 padrão). Licença AGPL-3.0-or-later.
@@ -26,6 +26,10 @@ padrão). Licença AGPL-3.0-or-later.
   níveis de tinta, limpezas com força/grupo/automáticas/parar, registro salvo
   e botão de atualização). Operações longas rodam em thread separada. A janela
   é redimensionável, usa fonte Segoe UI/tema do Windows e consciência de DPI.
+  Identidade visual Reprint: logo circular preta com impressora branca/azul,
+  cabeçalho preto com faixa azul vivo e fundo claro azulado (somente cores da logo;
+  bytes da logo em `src/logo_data.rs`, gerados por `tools/gen_logo.py`, embutidos
+  no exe e usados como ícone da janela, sem arquivo binário no repositório).
 - Busca de rede completa: impressoras instaladas no Windows lidas do registro
   (portas Standard TCP/IP com IP/host e portas WSD via LocationInformation do
   DAFWSDProvider, somente leitura), mais descoberta SNMP por broadcast global

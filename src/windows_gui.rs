@@ -17,6 +17,7 @@ use crate::gui_state::{
     power_checklist_text, read_key, strength_info, translate_desc, validate_cleaning_plan,
     CleaningPlan, GuiState,
 };
+use crate::logo_data::LOGO_BMP;
 use crate::maintenance::{parse_status, CleaningGroup, CleaningStrength, PrinterState};
 use crate::modeldb::{self, CounterCell};
 use crate::os_store::{
@@ -74,6 +75,19 @@ const WM_CLOSE: u32 = 16;
 const WM_COMMAND: u32 = 0x0111;
 const WM_NOTIFY: u32 = 0x004E;
 const WM_TIMER: u32 = 0x0113;
+const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_SETICON: u32 = 0x0080;
+const PBM_SETBARCOLOR: u32 = 0x0409;
+// Tema Reprint: somente cores da logo aprovada (preto, azul vivo #1965D2,
+// branco) e cinzas azulados derivados dela (COLORREF 0x00BBGGRR).
+const COLOR_BLACK: u32 = 0x0000_0000; // preto da logo (cabeçalho)
+const COLOR_VIVID_BLUE: u32 = 0x00D2_6519; // azul vivo da logo (destaques)
+const COLOR_LIGHT_BG: u32 = 0x00F8_F3EE; // cinza azulado bem claro derivado
+const COLOR_INK_BLUE: u32 = 0x003B_2310; // azul-preto derivado para textos
+const COLOR_WHITE: u32 = 0x00FF_FFFF;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
@@ -227,6 +241,49 @@ struct LvItemW {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: isize,
+    erase: i32,
+    paint: Rect,
+    restore: i32,
+    inc_update: i32,
+    reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_pels: i32,
+    y_pels: i32,
+    clr_used: u32,
+    clr_important: u32,
+}
+
+#[repr(C)]
+struct IconInfo {
+    is_icon: i32,
+    hot_x: u32,
+    hot_y: u32,
+    mask: isize,
+    color: isize,
+}
+
+#[repr(C)]
 struct NmHdr {
     hwnd_from: Hwnd,
     id_from: usize,
@@ -272,6 +329,12 @@ extern "system" {
     fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn SetProcessDPIAware() -> i32;
+    fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> isize;
+    fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
+    fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
+    fn CreateIconIndirect(info: *mut IconInfo) -> isize;
 }
 
 #[link(name = "kernel32")]
@@ -298,6 +361,29 @@ extern "system" {
         pitch_family: u32,
         face: *const u16,
     ) -> isize;
+    fn CreateSolidBrush(color: u32) -> isize;
+    fn DeleteObject(object: isize) -> i32;
+    fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn SetTextColor(hdc: isize, color: u32) -> u32;
+    fn SetStretchBltMode(hdc: isize, mode: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn StretchDIBits(
+        hdc: isize,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        bits: *const u8,
+        info: *const BitmapInfoHeader,
+        usage: u32,
+        rop: u32,
+    ) -> i32;
+    fn CreateBitmap(width: i32, height: i32, planes: u32, bit_count: u32, bits: *const u8)
+        -> isize;
 }
 
 #[link(name = "comctl32")]
@@ -379,6 +465,149 @@ fn msgbox(hwnd: Hwnd, text: &str, title: &str, kind: u32) -> i32 {
     unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), wide(title).as_ptr(), kind) }
 }
 
+fn brush(color: u32) -> isize {
+    unsafe { CreateSolidBrush(color) }
+}
+
+fn fill(hdc: isize, rect: Rect, color: u32) {
+    unsafe {
+        let b = CreateSolidBrush(color);
+        FillRect(hdc, &rect, b);
+        DeleteObject(b);
+    }
+}
+
+fn draw_logo(hdc: isize, x: i32, y: i32, size: i32) {
+    // BMP 128x128 24bpp embutido; cabeçalho de 54 bytes.
+    if LOGO_BMP.len() < 54 {
+        return;
+    }
+    let offset =
+        u32::from_le_bytes([LOGO_BMP[10], LOGO_BMP[11], LOGO_BMP[12], LOGO_BMP[13]]) as usize;
+    let info = BitmapInfoHeader {
+        size: 40,
+        width: 128,
+        height: 128,
+        planes: 1,
+        bit_count: 24,
+        compression: 0,
+        size_image: 0,
+        x_pels: 0,
+        y_pels: 0,
+        clr_used: 0,
+        clr_important: 0,
+    };
+    unsafe {
+        SetStretchBltMode(hdc, 4); // HALFTONE
+        StretchDIBits(
+            hdc,
+            x,
+            y,
+            size,
+            size,
+            0,
+            0,
+            128,
+            128,
+            LOGO_BMP[offset..].as_ptr(),
+            &info,
+            0,
+            0x00CC_0020, // SRCCOPY
+        );
+    }
+}
+
+fn paint_window(hwnd: Hwnd) {
+    unsafe {
+        let mut ps = PaintStruct {
+            hdc: 0,
+            erase: 0,
+            paint: Rect::default(),
+            restore: 0,
+            inc_update: 0,
+            reserved: [0; 32],
+        };
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc == 0 {
+            return;
+        }
+        let mut client = Rect::default();
+        GetClientRect(hwnd, &mut client);
+        let width = (client.right - client.left).max(1);
+        let height = (client.bottom - client.top).max(1);
+        let sy = height as f64 / 742.0;
+        let header_h = (64.0 * sy).round() as i32;
+        fill(hdc, client, COLOR_LIGHT_BG);
+        fill(
+            hdc,
+            Rect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: header_h,
+            },
+            COLOR_BLACK,
+        );
+        // Faixa azul vivo (cor da logo) logo abaixo do cabeçalho preto.
+        let strip_h = (5.0 * sy).round().max(3.0) as i32;
+        fill(
+            hdc,
+            Rect {
+                left: 0,
+                top: header_h,
+                right: width,
+                bottom: header_h + strip_h,
+            },
+            COLOR_VIVID_BLUE,
+        );
+        let logo_size = (52.0 * sy).round() as i32;
+        draw_logo(hdc, 12, ((header_h - logo_size) / 2).max(2), logo_size);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+fn create_logo_icon() -> isize {
+    // Ícone 32x32 amostrado do BMP embutido (linhas BMP são de baixo para cima).
+    const SIZE: usize = 32;
+    if LOGO_BMP.len() < 54 + 128 * 128 * 3 {
+        return 0;
+    }
+    let offset =
+        u32::from_le_bytes([LOGO_BMP[10], LOGO_BMP[11], LOGO_BMP[12], LOGO_BMP[13]]) as usize;
+    let mut color = vec![0u8; SIZE * SIZE * 4];
+    for y in 0..SIZE {
+        let src_y = 127 - (y * 128 / SIZE);
+        for x in 0..SIZE {
+            let src_x = x * 128 / SIZE;
+            let src = offset + (src_y * 128 + src_x) * 3;
+            let dst = (y * SIZE + x) * 4;
+            color[dst] = LOGO_BMP[src];
+            color[dst + 1] = LOGO_BMP[src + 1];
+            color[dst + 2] = LOGO_BMP[src + 2];
+            color[dst + 3] = 255;
+        }
+    }
+    let mask = [0u8; SIZE * SIZE / 8];
+    unsafe {
+        let color_bmp = CreateBitmap(SIZE as i32, SIZE as i32, 1, 32, color.as_ptr());
+        let mask_bmp = CreateBitmap(SIZE as i32, SIZE as i32, 1, 1, mask.as_ptr());
+        if color_bmp == 0 || mask_bmp == 0 {
+            return 0;
+        }
+        let mut info = IconInfo {
+            is_icon: 1,
+            hot_x: 0,
+            hot_y: 0,
+            mask: mask_bmp,
+            color: color_bmp,
+        };
+        let icon = CreateIconIndirect(&mut info);
+        DeleteObject(color_bmp);
+        DeleteObject(mask_bmp);
+        icon
+    }
+}
+
 enum Event {
     Log(String),
     Progress(String),
@@ -408,6 +637,8 @@ enum Event {
 
 #[derive(Default)]
 struct Controls {
+    title: Hwnd,
+    subtitle: Hwnd,
     headline: Hwnd,
     next: Hwnd,
     steps: Hwnd,
@@ -498,6 +729,8 @@ struct App {
     progress_tick: usize,
     /// Retângulos originais dos controles para redimensionar proporcional.
     layout: Vec<(Hwnd, i32, i32, i32, i32)>,
+    deep_brush: isize,
+    light_brush: isize,
 }
 
 // ---------------------------------------------------------------- transporte
@@ -778,21 +1011,22 @@ impl App {
             layout.push((hwnd, x, y, w, h));
             hwnd
         };
-        let title = mk("STATIC", "Reprint Reset", SS_LEFT, 16, 10, 500, 30, 0);
-        mk(
+        let title = mk("STATIC", "Reprint", SS_LEFT, 76, 6, 300, 32, 0);
+        self.c.title = title;
+        self.c.subtitle = mk(
             "STATIC",
-            "Reset das almofadas e manutenção da cabeça de impressão Epson — siga os passos na tela",
+            "Reprint Reset — almofadas e cabeça de impressão Epson",
             SS_LEFT,
-            16,
-            40,
-            900,
+            76,
+            38,
+            620,
             20,
             0,
         );
-        self.c.headline = mk("STATIC", "", SS_LEFT, 16, 66, 640, 28, 0);
-        self.c.steps = mk("STATIC", "", SS_RIGHT, 660, 70, 300, 22, 0);
-        self.c.next = mk("STATIC", "", SS_LEFT, 16, 96, 944, 36, 0);
-        self.c.progress = mk("msctls_progress32", "", PBS_SMOOTH, 16, 134, 944, 14, 0);
+        self.c.headline = mk("STATIC", "", SS_LEFT, 16, 74, 640, 28, 0);
+        self.c.steps = mk("STATIC", "", SS_RIGHT, 660, 78, 300, 22, 0);
+        self.c.next = mk("STATIC", "", SS_LEFT, 16, 102, 944, 32, 0);
+        self.c.progress = mk("msctls_progress32", "", PBS_SMOOTH, 16, 136, 944, 14, 0);
         unsafe {
             SendMessageW(self.c.progress, PBM_SETRANGE32, 0, 100);
         }
@@ -911,9 +1145,9 @@ impl App {
             "Como usar",
             BS_PUSHBUTTON | WS_TABSTOP,
             772,
-            12,
+            16,
             90,
-            28,
+            30,
             ID_HELP,
         );
         self.c.about = mk(
@@ -921,9 +1155,9 @@ impl App {
             "Sobre",
             BS_PUSHBUTTON | WS_TABSTOP,
             870,
-            12,
+            16,
             82,
-            28,
+            30,
             ID_ABOUT,
         );
         self.c.tabs = mk(
@@ -1610,8 +1844,32 @@ impl App {
         for hwnd in &self.c.all {
             unsafe { SendMessageW(*hwnd, WM_SETFONT, normal as Wparam, 1) };
         }
-        let title_font = font(-24, 700, "Segoe UI");
+        let title_font = font(-27, 700, "Segoe UI");
         unsafe { SendMessageW(title, WM_SETFONT, title_font as Wparam, 1) };
+        let subtitle_font = font(-13, 400, "Segoe UI");
+        unsafe { SendMessageW(self.c.subtitle, WM_SETFONT, subtitle_font as Wparam, 1) };
+        let tab_font = font(-14, 600, "Segoe UI");
+        unsafe { SendMessageW(self.c.tabs, WM_SETFONT, tab_font as Wparam, 1) };
+        let primary_font = font(-14, 600, "Segoe UI");
+        for hwnd in [
+            self.c.search,
+            self.c.read,
+            self.c.reset,
+            self.c.clean,
+            self.c.auto,
+            self.c.os_open,
+            self.c.os_save,
+        ] {
+            unsafe { SendMessageW(hwnd, WM_SETFONT, primary_font as Wparam, 1) };
+        }
+        unsafe {
+            SendMessageW(
+                self.c.progress,
+                PBM_SETBARCOLOR,
+                0,
+                COLOR_VIVID_BLUE as Lparam,
+            );
+        }
         let headline_font = font(-20, 700, "Segoe UI");
         unsafe { SendMessageW(self.c.headline, WM_SETFONT, headline_font as Wparam, 1) };
         let log_font = font(-13, 400, "Consolas");
@@ -3200,6 +3458,23 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam
         if !ptr.is_null() {
             let app = &mut *ptr;
             match msg {
+                WM_ERASEBKGND => return 1,
+                WM_PAINT => {
+                    paint_window(hwnd);
+                    return 0;
+                }
+                WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                    let hdc = wparam as isize;
+                    let control = lparam as Hwnd;
+                    if control == app.c.title || control == app.c.subtitle {
+                        SetBkMode(hdc, 1); // TRANSPARENT
+                        SetTextColor(hdc, COLOR_WHITE);
+                        return app.deep_brush as Lresult;
+                    }
+                    SetBkMode(hdc, 1);
+                    SetTextColor(hdc, COLOR_INK_BLUE);
+                    return app.light_brush as Lresult;
+                }
                 WM_COMMAND => {
                     let id = (wparam & 0xFFFF) as i32;
                     let notify = ((wparam >> 16) & 0xFFFF) as u32;
@@ -3218,6 +3493,7 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam
                     let width = (lparam & 0xFFFF) as i32;
                     let height = ((lparam >> 16) & 0xFFFF) as i32;
                     app.layout_controls(width, height);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
                 WM_GETMINMAXINFO => {
@@ -3279,15 +3555,16 @@ pub fn run() -> Result<(), String> {
         };
         InitCommonControlsEx(&icc);
         let class_name = wide("ReprintResetRustGui");
+        let logo_icon = create_logo_icon();
         let wc = WndClassW {
             style: 0,
             wnd_proc: Some(wnd_proc),
             cls_extra: 0,
             wnd_extra: 0,
             instance: GetModuleHandleW(std::ptr::null()),
-            icon: 0,
+            icon: logo_icon,
             cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
-            background: 16, // COLOR_BTNFACE + 1 (fundo padrão de janela)
+            background: brush(COLOR_LIGHT_BG),
             menu_name: std::ptr::null(),
             class_name: class_name.as_ptr(),
         };
@@ -3298,7 +3575,7 @@ pub fn run() -> Result<(), String> {
             0,
             class_name.as_ptr(),
             wide(&format!(
-                "Reprint Reset {} — almofadas e cabeça Epson",
+                "Reprint {} — almofadas e cabeça Epson",
                 update::CURRENT_VERSION
             ))
             .as_ptr(),
@@ -3329,8 +3606,14 @@ pub fn run() -> Result<(), String> {
             close_after_done: false,
             progress_tick: 0,
             layout: Vec::new(),
+            deep_brush: brush(COLOR_BLACK),
+            light_brush: brush(COLOR_LIGHT_BG),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
+        if logo_icon != 0 {
+            SendMessageW(hwnd, WM_SETICON, 1, logo_icon as Lparam);
+            SendMessageW(hwnd, WM_SETICON, 0, logo_icon as Lparam);
+        }
         app.create_controls();
         app.refresh();
         app.log(&format!(
