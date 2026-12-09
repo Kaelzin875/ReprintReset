@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Operações de alto nível: ler/zerar contadores, restaurar backup e dump da EEPROM.
 
+use crate::discovery::{
+    redact_serial, sanitize_serial, serial_from_ieee1284, serial_from_usb_instance,
+};
 use crate::epson::{parse_ieee1284, CtrlChannel, EpsonPrinter};
 use crate::modeldb::{normalize, CounterCell, ModelSpec};
 use std::collections::HashMap;
@@ -21,6 +24,12 @@ pub struct DeviceEntry {
     pub ip: Option<Ipv4Addr>,
     pub id1284: Option<String>,
     pub descr: Option<String>,
+    /// Nome da impressora instalada no Windows, quando veio do registro.
+    pub installed_name: Option<String>,
+    /// Host de rede (nome) quando o IP veio de resolução/porta instalada.
+    pub host: Option<String>,
+    /// Número de série para exibição na tela. Nunca vai para log/backup.
+    pub serial: Option<String>,
 }
 
 impl DeviceEntry {
@@ -31,6 +40,9 @@ impl DeviceEntry {
             ip: Some(ip),
             id1284: None,
             descr: None,
+            installed_name: None,
+            host: None,
+            serial: None,
         }
     }
     pub fn usb(path: String, id1284: Option<String>) -> Self {
@@ -40,6 +52,9 @@ impl DeviceEntry {
             ip: None,
             id1284,
             descr: None,
+            installed_name: None,
+            host: None,
+            serial: None,
         }
     }
     pub fn model_name(&self) -> String {
@@ -50,20 +65,42 @@ impl DeviceEntry {
                 }
             }
         }
-        normalize(self.descr.as_deref().unwrap_or(""))
+        let from_descr = normalize(self.descr.as_deref().unwrap_or(""));
+        if !from_descr.is_empty() {
+            return from_descr;
+        }
+        normalize(self.installed_name.as_deref().unwrap_or(""))
+    }
+    /// Número de série (exibição): campo próprio, IEEE 1284 ou instância USB.
+    pub fn serial(&self) -> Option<String> {
+        if let Some(serial) = self.serial.as_deref().and_then(sanitize_serial) {
+            return Some(serial);
+        }
+        if let Some(id) = &self.id1284 {
+            if let Some(serial) = serial_from_ieee1284(id) {
+                return Some(serial);
+            }
+        }
+        self.usb_path.as_deref().and_then(serial_from_usb_instance)
     }
     pub fn looks_epson(&self) -> bool {
-        [self.id1284.as_deref(), self.descr.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|s| s.to_ascii_uppercase().contains("EPSON"))
+        [
+            self.id1284.as_deref(),
+            self.descr.as_deref(),
+            self.installed_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| s.to_ascii_uppercase().contains("EPSON"))
     }
 }
 
 impl fmt::Display for DeviceEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let model = self.model_name();
-        let name = if model.is_empty() {
+        let name = if let Some(installed) = &self.installed_name {
+            installed.clone()
+        } else if model.is_empty() {
             "Impressora desconhecida".to_string()
         } else {
             format!("EPSON {model}")
@@ -73,7 +110,10 @@ impl fmt::Display for DeviceEntry {
             ConnKind::Network => write!(
                 f,
                 "{name}  (rede {})",
-                self.ip.map(|i| i.to_string()).unwrap_or_default()
+                self.ip
+                    .map(|i| i.to_string())
+                    .or_else(|| self.host.clone())
+                    .unwrap_or_default()
             ),
         }
     }
@@ -111,7 +151,7 @@ pub fn read_counters(
     if dev.kind == ConnKind::Usb && dev.id1284.as_deref().unwrap_or("").is_empty() {
         dev.id1284 = printer.read_id_string();
         if let Some(id) = &dev.id1284 {
-            log(format!("ID da impressora: {id}"));
+            log(format!("ID da impressora: {}", redact_serial(id)));
         }
     }
     let mut cells = spec.reset_plan();
@@ -376,7 +416,10 @@ pub fn save_backup(
     text.push_str("# Reprint Reset - valores da EEPROM\n");
     text.push_str(&format!("# modelo={model}\n"));
     text.push_str(&format!("# conexao={dev}\n"));
-    text.push_str(&format!("# id={}\n", dev.id1284.as_deref().unwrap_or("")));
+    text.push_str(&format!(
+        "# id={}\n",
+        redact_serial(dev.id1284.as_deref().unwrap_or(""))
+    ));
     text.push_str(&format!("# data={timestamp}\n"));
     text.push_str("# endereco=valor  (descricao)\n");
     for c in cells.iter().filter(|c| c.current.is_some()) {

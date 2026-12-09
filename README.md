@@ -19,18 +19,41 @@ padrão). Licença AGPL-3.0-or-later.
 - Travas de segurança da 1.1.1: no máximo 2 power cleanings por sequência;
   power cleaning exige conferência explícita de tanques/almofada/vazamentos;
   se o fim de uma power não for confirmado, a sequência para.
+- Interface gráfica nativa do Windows (Win32 via FFI, sem dependências):
+  abrir o exe sem argumentos mostra a janela guiada em português (painel de
+  estado/próximo passo, abas Almofadas/Cabeça/Registro, busca USB/rede, IP
+  manual, modelo, contadores com Situação, dump, restaurar backup, guia de
+  níveis de tinta, limpezas com força/grupo/automáticas/parar, registro salvo
+  e botão de atualização). Operações longas rodam em thread separada. A janela
+  é redimensionável, usa fonte Segoe UI/tema do Windows e consciência de DPI.
+- Busca de rede completa: impressoras instaladas no Windows lidas do registro
+  (portas Standard TCP/IP com IP/host e portas WSD via LocationInformation do
+  DAFWSDProvider, somente leitura), mais descoberta SNMP por broadcast global
+  e pelo broadcast dirigido de cada sub-rede local, sem repetir IP.
+- Número de série exibido na tela quando disponível: campo SERN/SN da string
+  IEEE 1284, instância USB ou Printer-MIB `prtGeneralSerialNumber` via SNMP.
+  O serial não é gravado no registro nem nos backups por padrão (a string
+  IEEE 1284 é salva com o serial oculto) e ainda não há banco de clientes.
+- Horário local do Windows (GetLocalTime) no registro, nos backups e no
+  comando TI de manutenção.
 
-## O que ainda não foi portado
+## Limitações conhecidas
 
-- A interface gráfica (a 1.1.x em C# continua sendo a versão com janelas).
-  Esta versão é por linha de comando.
-- Descoberta de rede só por broadcast global SNMP (a versão C# também usa o
-  broadcast de cada sub-rede e IPs de impressoras instaladas no Windows).
-  Se não achar, informe o IP com `--ip`.
-- O relógio do comando TI vai em UTC (a biblioteca padrão do Rust não expõe o
-  fuso local); é só o relógio interno da manutenção.
+- Porta WSD sem LocationInformation aproveitável (ou com vários dispositivos
+  WSD sem casamento claro) não rende IP: nesse caso vale a descoberta SNMP ou
+  o IP manual. Impressora instalada só com nome de rede depende de resolução
+  DNS/mDNS do Windows para virar IP.
+- Nem todo modelo informa o número de série por IEEE 1284/USB/SNMP; quando
+  não informa, a tela mostra "não informado".
+- A janela ainda não foi validada visualmente num Windows real nem em
+  impressora de bancada nesta etapa: a verificação é compilação cruzada,
+  clippy e testes com impressora/registro/SNMP simulados.
 
 ## Uso
+
+No Windows, abrir `ReprintResetRust.exe` sem argumentos mostra a interface
+gráfica (uso normal, sem linha de comando). Com argumentos, roda o modo de
+diagnóstico:
 
 ```text
 ReprintResetRust modelos [termo]
@@ -51,7 +74,8 @@ Backups e dumps vão para `Documentos\Reprint Reset` (ou `$REPRINT_DATA_DIR`).
 
 ```text
 cargo test            # impressora simulada D4/EEPROM, bytes, status, SNMP,
-                      # rede local, trava de segurança e fuzz dos parsers
+                      # rede local, GUI/sequências, descoberta (registro
+                      # TCP/IP/WSD, sub-rede, serial), trava e fuzz
 cargo clippy --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-gnu --all-targets
 ```

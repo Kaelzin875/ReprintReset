@@ -5,8 +5,11 @@
 //! base de modelos do reinkpy, EPSON-CTRL por USB/D4 (Windows) ou SNMP,
 //! manutenção remote mode (CH/NC) por USB ou rede (RAW 9100 / LPR 515).
 
+pub mod app_ops;
 pub mod d4;
+pub mod discovery;
 pub mod epson;
+pub mod gui_state;
 pub mod maintenance;
 pub mod modeldb;
 mod modeldb_generated;
@@ -14,6 +17,10 @@ pub mod netmaint;
 pub mod service;
 pub mod snmp;
 pub mod update;
+#[cfg(windows)]
+pub mod windows_discovery;
+#[cfg(windows)]
+pub mod windows_gui;
 #[cfg(windows)]
 pub mod windows_http;
 #[cfg(windows)]

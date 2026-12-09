@@ -10,6 +10,8 @@ pub const OID_SYS_DESCR: &str = "1.3.6.1.2.1.1.1.0";
 pub const OID_HR_DEVICE_DESCR: &str = "1.3.6.1.2.1.25.3.2.1.3.1";
 pub const OID_IEEE1284_ID: &str = "1.3.6.1.4.1.2699.1.2.1.2.1.1.3.1";
 pub const OID_EPSON_CTRL: &str = "1.3.6.1.4.1.1248.1.2.2.44.1.1.2.1";
+/// Printer-MIB prtGeneralSerialNumber (coluna; instância costuma ser .1).
+pub const OID_PRT_GENERAL_SERIAL: &str = "1.3.6.1.2.1.43.5.1.1.17";
 
 static REQ_ID: AtomicI32 = AtomicI32::new(0);
 
@@ -31,6 +33,7 @@ pub struct Reply {
     pub error_status: i32,
     pub value_tag: u8,
     pub value: Vec<u8>,
+    pub oid: Option<String>,
     pub from: Option<IpAddr>,
 }
 
@@ -89,10 +92,19 @@ pub fn encode_oid(oid: &str) -> Option<Vec<u8>> {
 }
 
 pub fn build_get(oid: &str, community: &str) -> Option<(Vec<u8>, i32)> {
+    build_request(0xA0, oid, community)
+}
+
+/// GETNEXT (0xA1), para ler a primeira instância de uma coluna de tabela.
+pub fn build_get_next(oid: &str, community: &str) -> Option<(Vec<u8>, i32)> {
+    build_request(0xA1, oid, community)
+}
+
+fn build_request(pdu_tag: u8, oid: &str, community: &str) -> Option<(Vec<u8>, i32)> {
     let req_id = next_req_id();
     let varbind = seq(&[&encode_oid(oid)?, &[0x05, 0x00]]);
     let pdu_content: Vec<u8> = [ber_int(req_id), ber_int(0), ber_int(0), seq(&[&varbind])].concat();
-    let pdu = tlv(0xA0, &pdu_content);
+    let pdu = tlv(pdu_tag, &pdu_content);
     Some((
         seq(&[&ber_int(0), &tlv(0x04, community.as_bytes()), &pdu]),
         req_id,
@@ -145,6 +157,31 @@ fn read_int(b: &[u8], start: usize, len: usize) -> Option<i32> {
     Some(v)
 }
 
+pub fn decode_oid(content: &[u8]) -> Option<String> {
+    let first = *content.first()?;
+    let mut arcs = vec![(first / 40) as u32, (first % 40) as u32];
+    let mut value: u32 = 0;
+    let mut in_arc = false;
+    for &byte in &content[1..] {
+        value = value.checked_shl(7)?.checked_add((byte & 0x7F) as u32)?;
+        in_arc = true;
+        if byte & 0x80 == 0 {
+            arcs.push(value);
+            value = 0;
+            in_arc = false;
+        }
+    }
+    if in_arc {
+        return None;
+    }
+    Some(
+        arcs.iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
 pub fn parse(b: &[u8]) -> Option<Reply> {
     let mut pos = 0usize;
     let msg = read_tlv(b, &mut pos)?;
@@ -163,13 +200,19 @@ pub fn parse(b: &[u8]) -> Option<Reply> {
     pos = vbl.start;
     let vb = read_tlv(b, &mut pos)?;
     pos = vb.start;
-    read_tlv(b, &mut pos)?; // oid
+    let oid_tlv = read_tlv(b, &mut pos)?;
+    let oid = if oid_tlv.tag == 0x06 {
+        decode_oid(&b[oid_tlv.start..oid_tlv.start + oid_tlv.len])
+    } else {
+        None
+    };
     let val = read_tlv(b, &mut pos)?;
     Some(Reply {
         request_id: read_int(b, rid.start, rid.len)?,
         error_status: read_int(b, est.start, est.len)?,
         value_tag: val.tag,
         value: b[val.start..val.start + val.len].to_vec(),
+        oid,
         from: None,
     })
 }
@@ -182,10 +225,36 @@ pub fn get(
     timeout: Duration,
     retries: u32,
 ) -> Option<Reply> {
+    request(ip, oid, community, timeout, retries, false)
+}
+
+/// GETNEXT unicast (primeira instância depois do OID). None em timeout/erro.
+pub fn get_next(
+    ip: Ipv4Addr,
+    oid: &str,
+    community: &str,
+    timeout: Duration,
+    retries: u32,
+) -> Option<Reply> {
+    request(ip, oid, community, timeout, retries, true)
+}
+
+fn request(
+    ip: Ipv4Addr,
+    oid: &str,
+    community: &str,
+    timeout: Duration,
+    retries: u32,
+    next: bool,
+) -> Option<Reply> {
     let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     udp.set_read_timeout(Some(timeout)).ok()?;
     for _ in 0..=retries {
-        let (pkt, rid) = build_get(oid, community)?;
+        let (pkt, rid) = if next {
+            build_get_next(oid, community)?
+        } else {
+            build_get(oid, community)?
+        };
         udp.send_to(&pkt, (ip, 161)).ok()?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -211,10 +280,28 @@ pub fn get(
     None
 }
 
-/// Procura impressoras por broadcast SNMP (255.255.255.255).
-/// A versão C# também mandava para o broadcast de cada sub-rede; sem dependências,
-/// o Rust usa o broadcast global — se não achar, informe o IP manualmente.
+/// Número de série pela Printer-MIB (prtGeneralSerialNumber), via GETNEXT
+/// na coluna para não presumir o índice da instância. Só exibição.
+pub fn printer_serial(ip: Ipv4Addr, community: &str, timeout: Duration) -> Option<String> {
+    let reply = get_next(ip, OID_PRT_GENERAL_SERIAL, community, timeout, 0)?;
+    let oid = reply.oid.as_deref()?;
+    if !oid.starts_with(&format!("{OID_PRT_GENERAL_SERIAL}.")) {
+        return None;
+    }
+    crate::discovery::sanitize_serial(&String::from_utf8_lossy(&reply.value))
+}
+
+/// Procura impressoras por broadcast SNMP: global (255.255.255.255) e o
+/// broadcast dirigido de cada sub-rede local, como a versão C#.
 pub fn discover(wait: Duration, community: &str) -> Vec<(Ipv4Addr, String)> {
+    discover_to(&crate::discovery::broadcast_targets(), wait, community)
+}
+
+pub fn discover_to(
+    targets: &[Ipv4Addr],
+    wait: Duration,
+    community: &str,
+) -> Vec<(Ipv4Addr, String)> {
     let mut found: Vec<(Ipv4Addr, String)> = Vec::new();
     let Ok(udp) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
         return found;
@@ -225,7 +312,9 @@ pub fn discover(wait: Duration, community: &str) -> Vec<(Ipv4Addr, String)> {
         return found;
     };
     for _ in 0..2 {
-        let _ = udp.send_to(&pkt, (Ipv4Addr::BROADCAST, 161));
+        for target in targets {
+            let _ = udp.send_to(&pkt, (*target, 161));
+        }
     }
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {

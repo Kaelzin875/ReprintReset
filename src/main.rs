@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Interface de linha de comando da versão em Rust.
-//!
-//! A interface gráfica ainda não foi portada: esta é a versão de teste do núcleo
-//! em Rust, com as mesmas travas de segurança da 1.1.1 em C#.
+//! Reprint Reset em Rust: sem argumentos abre a interface gráfica (Windows);
+//! com argumentos roda a linha de comando (diagnóstico).
 
+use reprint_reset::app_ops::{now_parts, timestamp};
 use reprint_reset::epson::{encode, CtrlChannel};
 use reprint_reset::maintenance::{
     build_head_cleaning_group, build_job_end, build_nozzle_check, is_cleaning_sequence_allowed,
-    parse_status, power_cycles, wait_until_finished, CleaningGroup, CleaningStrength,
-    DateTimeParts, WaitConfig, WaitOutcome,
+    parse_status, power_cycles, wait_until_finished, CleaningGroup, CleaningStrength, WaitConfig,
+    WaitOutcome,
 };
 use reprint_reset::modeldb;
 use reprint_reset::service::{self, DeviceEntry};
@@ -18,13 +17,25 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 fn main() -> ExitCode {
     if let Ok(exe) = std::env::current_exe() {
         reprint_reset::update::cleanup_old_exe(&exe);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        #[cfg(windows)]
+        {
+            return match reprint_reset::windows_gui::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Erro: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -222,10 +233,20 @@ fn usb_list() -> Result<(), String> {
         println!("Nenhuma impressora USB encontrada.");
     }
     for info in list {
+        let dev = DeviceEntry::usb(info.device_path.clone(), info.id1284.clone());
+        let serial = dev.serial();
+        let mut path = info.device_path.clone();
+        if let Some(serial) = &serial {
+            path = path.replace(serial.as_str(), "[oculto]");
+        }
         println!(
-            "{}\n  {}",
-            info.id1284.as_deref().unwrap_or("(sem ID)"),
-            info.device_path
+            "{}\n  Nº de série: {}\n  {}",
+            info.id1284
+                .as_deref()
+                .map(reprint_reset::discovery::redact_serial)
+                .unwrap_or_else(|| "(sem ID)".to_string()),
+            serial.as_deref().unwrap_or("não informado"),
+            path
         );
     }
     Ok(())
@@ -599,46 +620,4 @@ fn data_folder() -> PathBuf {
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join("Documents").join("Reprint Reset")
-}
-
-/// Data/hora UTC a partir do relógio do sistema (a std não expõe fuso local;
-/// o comando TI é só o relógio interno da manutenção).
-fn now_parts() -> DateTimeParts {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    DateTimeParts {
-        year: year as u16,
-        month: month as u8,
-        day: day as u8,
-        hour: (tod / 3600) as u8,
-        minute: ((tod % 3600) / 60) as u8,
-        second: (tod % 60) as u8,
-    }
-}
-
-fn timestamp() -> String {
-    let p = now_parts();
-    format!(
-        "{:04}{:02}{:02}_{:02}{:02}{:02}",
-        p.year, p.month, p.day, p.hour, p.minute, p.second
-    )
-}
-
-/// Algoritmo civil de Howard Hinnant: dias desde 1970-01-01 -> (ano, mês, dia).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }

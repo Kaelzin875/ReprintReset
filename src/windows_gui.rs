@@ -1,0 +1,2534 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Interface gráfica nativa do Windows (Win32 via FFI, sem dependências).
+//! Uso normal sem linha de comando: janela guiada em português, operações
+//! longas em thread separada e registro visível/salvo. A lógica de estado e
+//! validação fica em `gui_state`/`app_ops` (testável fora do Windows).
+
+#![cfg(windows)]
+
+use crate::app_ops::{
+    append_log_file, clock_hms, data_folder, now_parts, random_interval, run_cleaning_sequence,
+    run_nozzle_check, timestamp, PrinterIo, SequenceCallbacks, SequenceConfig,
+};
+use crate::discovery::{redact_serial, InstalledKind};
+use crate::epson::{encode, CtrlChannel};
+use crate::gui_state::{
+    counter_situation, ink_levels_guide_text, model_support_text, parse_ip, parse_u32_field,
+    power_checklist_text, read_key, strength_info, translate_desc, validate_cleaning_plan,
+    CleaningPlan, GuiState,
+};
+use crate::maintenance::{parse_status, CleaningGroup, CleaningStrength, PrinterState};
+use crate::modeldb::{self, CounterCell};
+use crate::service::{self, ConnKind, DeviceEntry, OperationResult};
+use crate::snmp::{self, SnmpCtrlChannel};
+use crate::update::{self, Release};
+use std::ffi::OsStr;
+use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+type Hwnd = isize;
+type Wparam = usize;
+type Lparam = isize;
+type Lresult = isize;
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000; // redimensionável/maximizável
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const WS_VSCROLL: u32 = 0x0020_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const WS_GROUP: u32 = 0x0002_0000;
+const BS_PUSHBUTTON: u32 = 0;
+const BS_GROUPBOX: u32 = 7;
+const BS_AUTOCHECKBOX: u32 = 3;
+const BS_AUTORADIOBUTTON: u32 = 9;
+const SS_LEFT: u32 = 0;
+const SS_RIGHT: u32 = 2;
+const ES_LEFT: u32 = 0;
+const ES_MULTILINE: u32 = 4;
+const ES_AUTOVSCROLL: u32 = 0x40;
+const ES_READONLY: u32 = 0x800;
+const ES_NUMBER: u32 = 0x2000;
+const CBS_DROPDOWN: u32 = 2;
+const CBS_DROPDOWNLIST: u32 = 3;
+const CBS_AUTOHSCROLL: u32 = 0x40;
+const LVS_REPORT: u32 = 1;
+const LVS_SINGLESEL: u32 = 4;
+const LVS_SHOWSELALWAYS: u32 = 8;
+const PBS_SMOOTH: u32 = 1;
+const CW_USEDEFAULT: i32 = -2147483648;
+const SW_SHOW: i32 = 5;
+const SW_HIDE: i32 = 0;
+const WM_DESTROY: u32 = 2;
+const WM_SIZE: u32 = 0x0005;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_CLOSE: u32 = 16;
+const WM_COMMAND: u32 = 0x0111;
+const WM_NOTIFY: u32 = 0x004E;
+const WM_TIMER: u32 = 0x0113;
+const WM_SETFONT: u32 = 0x0030;
+const WM_GETTEXT: u32 = 0x000D;
+const WM_GETTEXTLENGTH: u32 = 0x000E;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_RESETCONTENT: u32 = 0x014B;
+const CBN_SELCHANGE: u32 = 1;
+const EN_CHANGE: u32 = 0x0300;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
+const PBM_SETPOS: u32 = 0x0402;
+const PBM_SETRANGE32: u32 = 0x0406;
+const TCM_INSERTITEMW: u32 = 0x133E;
+const TCM_GETCURSEL: u32 = 0x130B;
+const TCN_SELCHANGE: isize = -551;
+const LVM_INSERTCOLUMNW: u32 = 0x1061;
+const LVM_INSERTITEMW: u32 = 0x104D;
+const LVM_SETITEMTEXTW: u32 = 0x1074;
+const LVM_DELETEALLITEMS: u32 = 0x1009;
+const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036;
+const LVS_EX_FULLROWSELECT: isize = 0x20;
+const LVS_EX_GRIDLINES: isize = 1;
+const GWLP_USERDATA: i32 = -21;
+const IDOK: i32 = 1;
+const IDYES: i32 = 6;
+const MB_OK: u32 = 0;
+const MB_OKCANCEL: u32 = 1;
+const MB_YESNO: u32 = 4;
+const MB_ICONERROR: u32 = 0x10;
+const MB_ICONQUESTION: u32 = 0x20;
+const MB_ICONWARNING: u32 = 0x30;
+const MB_ICONINFORMATION: u32 = 0x40;
+const MB_DEFBUTTON2: u32 = 0x100;
+const ICC_TAB_CLASSES: u32 = 8;
+const ICC_PROGRESS_CLASS: u32 = 0x20;
+const ICC_LISTVIEW_CLASSES: u32 = 1;
+
+const ID_USB: i32 = 101;
+const ID_NET: i32 = 102;
+const ID_SEARCH: i32 = 103;
+const ID_DEVICE: i32 = 104;
+const ID_IP: i32 = 105;
+const ID_USE_IP: i32 = 106;
+const ID_MODEL: i32 = 107;
+const ID_UPDATE: i32 = 108;
+const ID_TABS: i32 = 109;
+const ID_HELP: i32 = 110;
+const ID_ABOUT: i32 = 111;
+const ID_READ: i32 = 201;
+const ID_RESET: i32 = 202;
+const ID_SAVE: i32 = 203;
+const ID_RESTORE: i32 = 204;
+const ID_FOLDER: i32 = 205;
+const ID_DUMP: i32 = 206;
+const ID_INK: i32 = 207;
+const ID_NOZZLE: i32 = 301;
+const ID_STRENGTH: i32 = 302;
+const ID_GROUP: i32 = 303;
+const ID_CLEAN: i32 = 304;
+const ID_COUNT: i32 = 305;
+const ID_MIN: i32 = 306;
+const ID_MAX: i32 = 307;
+const ID_NOZZLE_AFTER: i32 = 308;
+const ID_AUTO: i32 = 309;
+const ID_STOP: i32 = 310;
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    wnd_proc: Option<extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult>,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: isize,
+    icon: isize,
+    cursor: isize,
+    background: isize,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    wparam: Wparam,
+    lparam: Lparam,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+#[repr(C)]
+struct InitCommonControlsEx {
+    size: u32,
+    icc: u32,
+}
+
+#[repr(C)]
+struct TcItemW {
+    mask: u32,
+    state: u32,
+    state_mask: u32,
+    text: *mut u16,
+    text_max: i32,
+    image: i32,
+    lparam: Lparam,
+}
+
+#[repr(C)]
+struct LvColumnW {
+    mask: u32,
+    fmt: i32,
+    cx: i32,
+    text: *mut u16,
+    text_max: i32,
+    sub_item: i32,
+    image: i32,
+    order: i32,
+}
+
+#[repr(C)]
+struct LvItemW {
+    mask: u32,
+    item: i32,
+    sub_item: i32,
+    state: u32,
+    state_mask: u32,
+    text: *mut u16,
+    text_max: i32,
+    image: i32,
+    lparam: Lparam,
+    indent: i32,
+    group_id: i32,
+    columns: u32,
+    columns_ptr: *mut u32,
+    col_fmt: *mut i32,
+    group: i32,
+}
+
+#[repr(C)]
+struct NmHdr {
+    hwnd_from: Hwnd,
+    id_from: usize,
+    code: isize,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(wc: *const WndClassW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: Hwnd,
+        menu: isize,
+        instance: isize,
+        param: *mut std::ffi::c_void,
+    ) -> Hwnd;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+    fn UpdateWindow(hwnd: Hwnd) -> i32;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+    fn PostQuitMessage(code: i32);
+    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> Lresult;
+    fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, proc: *mut std::ffi::c_void) -> usize;
+    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
+    fn GetConsoleWindow() -> Hwnd;
+    fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
+    fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    fn SetProcessDPIAware() -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+    fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_family: u32,
+        face: *const u16,
+    ) -> isize;
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControlsEx(icc: *const InitCommonControlsEx) -> i32;
+}
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(hwnd: Hwnd, sub_app: *const u16, sub_id_list: *const u16) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: Hwnd,
+        operation: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn set_text(hwnd: Hwnd, text: &str) {
+    unsafe { SetWindowTextW(hwnd, wide(text).as_ptr()) };
+}
+
+fn get_text(hwnd: Hwnd) -> String {
+    unsafe {
+        let len = SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = SendMessageW(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as Lparam);
+        if copied <= 0 {
+            return String::new();
+        }
+        std::ffi::OsString::from_wide(&buf[..copied as usize])
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+fn combo_add(hwnd: Hwnd, text: &str) {
+    unsafe { SendMessageW(hwnd, CB_ADDSTRING, 0, wide(text).as_ptr() as Lparam) };
+}
+
+fn combo_sel(hwnd: Hwnd) -> i32 {
+    unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) as i32 }
+}
+
+fn combo_set_sel(hwnd: Hwnd, index: i32) {
+    unsafe { SendMessageW(hwnd, CB_SETCURSEL, index as Wparam, 0) };
+}
+
+fn checked(hwnd: Hwnd) -> bool {
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == 1 }
+}
+
+fn set_checked(hwnd: Hwnd, value: bool) {
+    unsafe { SendMessageW(hwnd, BM_SETCHECK, value as Wparam, 0) };
+}
+
+fn enable(hwnd: Hwnd, value: bool) {
+    unsafe { EnableWindow(hwnd, value as i32) };
+}
+
+fn show(hwnd: Hwnd, value: bool) {
+    unsafe { ShowWindow(hwnd, if value { SW_SHOW } else { SW_HIDE }) };
+}
+
+fn msgbox(hwnd: Hwnd, text: &str, title: &str, kind: u32) -> i32 {
+    unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), wide(title).as_ptr(), kind) }
+}
+
+enum Event {
+    Log(String),
+    Progress(String),
+    Devices {
+        list: Vec<DeviceEntry>,
+        append: bool,
+        empty_msg: String,
+    },
+    Counters {
+        dev: DeviceEntry,
+        result: OperationResult,
+        key: String,
+        title: String,
+        mark_read: bool,
+    },
+    Message {
+        title: String,
+        text: String,
+        ok: bool,
+        show_dialog: bool,
+    },
+    AskSecondPower(mpsc::Sender<bool>),
+    UpdateChecked(Result<Option<Release>, String>),
+    UpdateInstalled(Result<String, String>),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Controls {
+    headline: Hwnd,
+    next: Hwnd,
+    steps: Hwnd,
+    progress: Hwnd,
+    status: Hwnd,
+    rb_usb: Hwnd,
+    rb_net: Hwnd,
+    search: Hwnd,
+    device: Hwnd,
+    ip_label: Hwnd,
+    ip: Hwnd,
+    use_ip: Hwnd,
+    detected: Hwnd,
+    serial: Hwnd,
+    model: Hwnd,
+    support: Hwnd,
+    update: Hwnd,
+    help: Hwnd,
+    about: Hwnd,
+    tabs: Hwnd,
+    counters: Hwnd,
+    read: Hwnd,
+    reset: Hwnd,
+    save: Hwnd,
+    restore: Hwnd,
+    folder: Hwnd,
+    dump: Hwnd,
+    ink: Hwnd,
+    nozzle: Hwnd,
+    strength: Hwnd,
+    group: Hwnd,
+    strength_info: Hwnd,
+    clean: Hwnd,
+    count: Hwnd,
+    min: Hwnd,
+    max: Hwnd,
+    nozzle_after: Hwnd,
+    auto: Hwnd,
+    stop: Hwnd,
+    auto_status: Hwnd,
+    log: Hwnd,
+    pads_group: Vec<Hwnd>,
+    head_group: Vec<Hwnd>,
+    all: Vec<Hwnd>,
+}
+
+struct App {
+    hwnd: Hwnd,
+    c: Controls,
+    state: GuiState,
+    devices: Vec<DeviceEntry>,
+    last_cells: Option<Vec<CounterCell>>,
+    tx: mpsc::Sender<Event>,
+    rx: mpsc::Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+    cancellable: bool,
+    close_after_done: bool,
+    progress_tick: usize,
+    /// Retângulos originais dos controles para redimensionar proporcional.
+    layout: Vec<(Hwnd, i32, i32, i32, i32)>,
+}
+
+// ---------------------------------------------------------------- transporte
+
+struct TargetIo {
+    dev: DeviceEntry,
+    channel: Option<Box<dyn CtrlChannel>>,
+    event_tx: Option<mpsc::Sender<Event>>,
+}
+
+impl TargetIo {
+    fn new(dev: DeviceEntry, event_tx: Option<mpsc::Sender<Event>>) -> Self {
+        Self {
+            dev,
+            channel: None,
+            event_tx,
+        }
+    }
+    fn ctrl(&mut self, log: &dyn Fn(String)) -> Result<&mut dyn CtrlChannel, String> {
+        if self.channel.is_none() {
+            let channel: Box<dyn CtrlChannel> = match self.dev.kind {
+                ConnKind::Network => {
+                    let ip = self.dev.ip.ok_or("impressora de rede sem IP")?;
+                    log(format!("Conectando por SNMP em {ip}..."));
+                    Box::new(SnmpCtrlChannel::new(ip))
+                }
+                ConnKind::Usb => {
+                    let path = self
+                        .dev
+                        .usb_path
+                        .clone()
+                        .ok_or("impressora USB sem caminho")?;
+                    log("Abrindo USB (IEEE 1284.4)...".to_string());
+                    let event_tx = self.event_tx.clone();
+                    Box::new(
+                        crate::windows_usb::open_usb_ctrl(&path, move |m| {
+                            if let Some(tx) = &event_tx {
+                                let _ = tx.send(Event::Log(m));
+                            }
+                        })
+                        .map_err(|e| e.to_string())?,
+                    )
+                }
+            };
+            self.channel = Some(channel);
+        }
+        Ok(self.channel.as_deref_mut().unwrap())
+    }
+}
+
+impl PrinterIo for TargetIo {
+    fn send_maintenance(
+        &mut self,
+        data: &[u8],
+        what: &str,
+        log: &dyn Fn(String),
+    ) -> Result<(), String> {
+        self.channel = None;
+        log(format!(
+            "  bytes: {}",
+            data.iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        match self.dev.kind {
+            ConnKind::Network => {
+                let ip = self.dev.ip.ok_or("impressora de rede sem IP")?;
+                crate::netmaint::send_network(ip, data, what, log).map_err(|e| e.to_string())
+            }
+            ConnKind::Usb => {
+                use crate::d4::RawDevice;
+                let path = self
+                    .dev
+                    .usb_path
+                    .clone()
+                    .ok_or("impressora USB sem caminho")?;
+                log(format!(
+                    "Enviando {what} pela USB ({} bytes)...",
+                    data.len()
+                ));
+                let mut dev =
+                    crate::windows_usb::UsbPrintDevice::open(&path).map_err(|e| e.to_string())?;
+                dev.write(data, Duration::from_secs(10))
+                    .map_err(|e| e.to_string())?;
+                log("Comando entregue à impressora.".to_string());
+                Ok(())
+            }
+        }
+    }
+
+    fn read_status(&mut self) -> Option<PrinterState> {
+        let silent = |_: String| {};
+        let channel = self.ctrl(&silent).ok()?;
+        channel
+            .send(&encode(b"st", &[0x01]))
+            .as_deref()
+            .and_then(parse_status)
+    }
+
+    fn reset_status_session(&mut self) {
+        self.channel = None;
+    }
+}
+
+fn fill_network_id(dev: &mut DeviceEntry) {
+    let Some(ip) = dev.ip else { return };
+    if let Some(r) = snmp::get(
+        ip,
+        snmp::OID_IEEE1284_ID,
+        "public",
+        Duration::from_millis(1000),
+        0,
+    ) {
+        dev.id1284 = Some(
+            r.value
+                .iter()
+                .map(|&b| b as char)
+                .collect::<String>()
+                .trim_end_matches('\0')
+                .to_string(),
+        );
+    }
+    if dev.model_name().is_empty() {
+        if let Some(r) = snmp::get(
+            ip,
+            snmp::OID_HR_DEVICE_DESCR,
+            "public",
+            Duration::from_millis(1000),
+            0,
+        ) {
+            dev.descr = Some(String::from_utf8_lossy(&r.value).to_string());
+        }
+    }
+    if dev.serial().is_none() {
+        dev.serial = snmp::printer_serial(ip, "public", Duration::from_millis(800));
+    }
+}
+
+fn resolve_host(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    (host, 161u16)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        })
+}
+
+/// Impressoras de rede instaladas no Windows (registro TCP/IP/WSD), com o
+/// IP resolvido e identificação SNMP quando ela responde. O serial fica só
+/// no objeto para exibição; nada dele vai para o registro.
+fn installed_network_devices(log: &dyn Fn(String)) -> Vec<DeviceEntry> {
+    let mut out: Vec<DeviceEntry> = Vec::new();
+    for installed in crate::windows_discovery::installed_printers() {
+        if installed.kind == InstalledKind::Usb || installed.kind == InstalledKind::Other {
+            continue;
+        }
+        let Some(host) = installed.host.clone() else {
+            if installed.looks_epson() {
+                log(format!(
+                    "Instalada no Windows: {} (porta {}), sem IP/host na porta.",
+                    installed.name, installed.port_name
+                ));
+            }
+            continue;
+        };
+        let Some(ip) = installed.ip.or_else(|| resolve_host(&host)) else {
+            if installed.looks_epson() {
+                log(format!(
+                    "Instalada no Windows: {} — não consegui resolver {host}.",
+                    installed.name
+                ));
+            }
+            continue;
+        };
+        if out.iter().any(|d: &DeviceEntry| d.ip == Some(ip)) {
+            continue;
+        }
+        let mut dev = DeviceEntry::network(ip);
+        dev.installed_name = Some(installed.name.clone());
+        dev.host = Some(host);
+        if let Some(reply) = snmp::get(
+            ip,
+            snmp::OID_SYS_DESCR,
+            "public",
+            Duration::from_millis(1000),
+            0,
+        ) {
+            dev.descr = Some(String::from_utf8_lossy(&reply.value).to_string());
+        }
+        fill_network_id(&mut dev);
+        if installed.looks_epson() || dev.looks_epson() {
+            log(format!("Instalada no Windows: {} em {ip}.", installed.name));
+            out.push(dev);
+        }
+    }
+    out
+}
+
+fn probe_ip(ip: Ipv4Addr, log: &dyn Fn(String)) -> Option<DeviceEntry> {
+    let mut dev = DeviceEntry::network(ip);
+    let reply = snmp::get(ip, snmp::OID_SYS_DESCR, "public", Duration::from_secs(3), 1)?;
+    dev.descr = Some(String::from_utf8_lossy(&reply.value).to_string());
+    fill_network_id(&mut dev);
+    log(format!(
+        "Rede: {ip} -> {} | {}",
+        dev.descr.as_deref().unwrap_or(""),
+        redact_serial(dev.id1284.as_deref().unwrap_or(""))
+    ));
+    Some(dev)
+}
+
+// ---------------------------------------------------------------- janela
+
+#[allow(clippy::too_many_arguments)]
+fn create(
+    parent: Hwnd,
+    class: &str,
+    text: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: i32,
+) -> Hwnd {
+    unsafe {
+        CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            id as isize,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+fn font(height: i32, weight: i32, face: &str) -> isize {
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            5, // CLEARTYPE_QUALITY
+            0,
+            wide(face).as_ptr(),
+        )
+    }
+}
+
+impl App {
+    fn create_controls(&mut self) {
+        let p = self.hwnd;
+        let mut all: Vec<Hwnd> = Vec::new();
+        let mut layout: Vec<(Hwnd, i32, i32, i32, i32)> = Vec::new();
+        let mut mk = |class: &str, text: &str, style: u32, x, y, w, h, id| {
+            let hwnd = create(p, class, text, style, x, y, w, h, id);
+            all.push(hwnd);
+            layout.push((hwnd, x, y, w, h));
+            hwnd
+        };
+        let title = mk("STATIC", "Reprint Reset", SS_LEFT, 16, 10, 500, 30, 0);
+        mk(
+            "STATIC",
+            "Reset das almofadas e manutenção da cabeça de impressão Epson — siga os passos na tela",
+            SS_LEFT,
+            16,
+            40,
+            900,
+            20,
+            0,
+        );
+        self.c.headline = mk("STATIC", "", SS_LEFT, 16, 66, 640, 28, 0);
+        self.c.steps = mk("STATIC", "", SS_RIGHT, 660, 70, 300, 22, 0);
+        self.c.next = mk("STATIC", "", SS_LEFT, 16, 96, 944, 36, 0);
+        self.c.progress = mk("msctls_progress32", "", PBS_SMOOTH, 16, 134, 944, 14, 0);
+        unsafe {
+            SendMessageW(self.c.progress, PBM_SETRANGE32, 0, 100);
+        }
+        mk(
+            "BUTTON",
+            "Impressora e modelo",
+            BS_GROUPBOX,
+            12,
+            156,
+            956,
+            128,
+            0,
+        );
+        self.c.rb_usb = mk(
+            "BUTTON",
+            "USB",
+            BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+            28,
+            182,
+            70,
+            24,
+            ID_USB,
+        );
+        self.c.rb_net = mk(
+            "BUTTON",
+            "Rede (Wi-Fi / cabo)",
+            BS_AUTORADIOBUTTON | WS_TABSTOP,
+            104,
+            182,
+            180,
+            24,
+            ID_NET,
+        );
+        set_checked(self.c.rb_usb, true);
+        self.c.search = mk(
+            "BUTTON",
+            "Procurar impressoras",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            292,
+            178,
+            190,
+            30,
+            ID_SEARCH,
+        );
+        self.c.device = mk(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+            492,
+            178,
+            300,
+            240,
+            ID_DEVICE,
+        );
+        self.c.update = mk(
+            "BUTTON",
+            "Buscar atualização",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            802,
+            178,
+            150,
+            30,
+            ID_UPDATE,
+        );
+        self.c.ip_label = mk("STATIC", "IP manual:", SS_LEFT, 28, 218, 80, 22, 0);
+        self.c.ip = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            112,
+            214,
+            140,
+            26,
+            ID_IP,
+        );
+        self.c.use_ip = mk(
+            "BUTTON",
+            "Usar este IP",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            260,
+            212,
+            120,
+            30,
+            ID_USE_IP,
+        );
+        self.c.detected = mk("STATIC", "Detectado: —", SS_LEFT, 400, 218, 552, 22, 0);
+        mk("STATIC", "Modelo usado:", SS_LEFT, 28, 252, 110, 22, 0);
+        self.c.model = mk(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
+            142,
+            248,
+            200,
+            300,
+            ID_MODEL,
+        );
+        for name in modeldb::all_model_names() {
+            combo_add(self.c.model, name);
+        }
+        self.c.support = mk("STATIC", "", SS_LEFT, 354, 252, 300, 22, 0);
+        self.c.serial = mk("STATIC", "Nº de série: —", SS_LEFT, 664, 252, 288, 22, 0);
+
+        self.c.help = mk(
+            "BUTTON",
+            "Como usar",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            772,
+            12,
+            90,
+            28,
+            ID_HELP,
+        );
+        self.c.about = mk(
+            "BUTTON",
+            "Sobre",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            870,
+            12,
+            82,
+            28,
+            ID_ABOUT,
+        );
+        self.c.tabs = mk(
+            "SysTabControl32",
+            "",
+            WS_TABSTOP,
+            12,
+            292,
+            956,
+            408,
+            ID_TABS,
+        );
+        for (i, label) in [
+            "Almofadas (reset do contador)",
+            "Cabeça de impressão",
+            "Registro (detalhes)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut text = wide(label);
+            let item = TcItemW {
+                mask: 1, // TCIF_TEXT
+                state: 0,
+                state_mask: 0,
+                text: text.as_mut_ptr(),
+                text_max: 0,
+                image: -1,
+                lparam: 0,
+            };
+            unsafe {
+                SendMessageW(self.c.tabs, TCM_INSERTITEMW, i, &item as *const _ as Lparam);
+            }
+        }
+
+        // Aba Almofadas
+        self.c.counters = mk(
+            "SysListView32",
+            "",
+            LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,
+            24,
+            332,
+            640,
+            340,
+            0,
+        );
+        unsafe {
+            SendMessageW(
+                self.c.counters,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                0,
+                LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES,
+            );
+        }
+        for (i, (label, width)) in [
+            ("Contador", 250),
+            ("Valor atual", 100),
+            ("Vai virar", 90),
+            ("Situação", 120),
+            ("Endereço", 80),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut text = wide(label);
+            let col = LvColumnW {
+                mask: 1 | 2 | 4, // LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM
+                fmt: 0,
+                cx: *width,
+                text: text.as_mut_ptr(),
+                text_max: 0,
+                sub_item: i as i32,
+                image: 0,
+                order: 0,
+            };
+            unsafe {
+                SendMessageW(
+                    self.c.counters,
+                    LVM_INSERTCOLUMNW,
+                    i,
+                    &col as *const _ as Lparam,
+                );
+            }
+        }
+        self.c.read = mk(
+            "BUTTON",
+            "1) Ler contadores",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            684,
+            332,
+            268,
+            36,
+            ID_READ,
+        );
+        self.c.reset = mk(
+            "BUTTON",
+            "2) Zerar contadores",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            684,
+            376,
+            268,
+            36,
+            ID_RESET,
+        );
+        self.c.save = mk(
+            "BUTTON",
+            "Salvar leitura",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            684,
+            428,
+            268,
+            32,
+            ID_SAVE,
+        );
+        self.c.restore = mk(
+            "BUTTON",
+            "Restaurar backup...",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            684,
+            468,
+            268,
+            32,
+            ID_RESTORE,
+        );
+        self.c.dump = mk(
+            "BUTTON",
+            "Salvar dump da EEPROM",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            684,
+            508,
+            268,
+            32,
+            ID_DUMP,
+        );
+        self.c.ink = mk(
+            "BUTTON",
+            "Resetar níveis de tinta...",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            684,
+            548,
+            268,
+            32,
+            ID_INK,
+        );
+        self.c.folder = mk(
+            "BUTTON",
+            "Abrir pasta de backups",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            684,
+            588,
+            268,
+            32,
+            ID_FOLDER,
+        );
+        self.c.pads_group = vec![
+            self.c.counters,
+            self.c.read,
+            self.c.reset,
+            self.c.save,
+            self.c.restore,
+            self.c.dump,
+            self.c.ink,
+            self.c.folder,
+        ];
+
+        // Aba Cabeça
+        self.c.nozzle = mk(
+            "BUTTON",
+            "Imprimir teste de bicos",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            24,
+            332,
+            230,
+            34,
+            ID_NOZZLE,
+        );
+        let lbl_strength = mk("STATIC", "Força da limpeza:", SS_LEFT, 24, 386, 140, 22, 0);
+        self.c.strength = mk(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+            168,
+            382,
+            260,
+            140,
+            ID_STRENGTH,
+        );
+        for label in [
+            "Fraca (limpeza comum)",
+            "Média (power cleaning)",
+            "Forte (power; 2ª só após conferir)",
+        ] {
+            combo_add(self.c.strength, label);
+        }
+        combo_set_sel(self.c.strength, 0);
+        let lbl_group = mk("STATIC", "Limpar:", SS_LEFT, 444, 386, 60, 22, 0);
+        self.c.group = mk(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+            508,
+            382,
+            280,
+            140,
+            ID_GROUP,
+        );
+        for label in [
+            "Todas as cores",
+            "Só o preto",
+            "Coloridas (ciano+magenta+amarelo)",
+        ] {
+            combo_add(self.c.group, label);
+        }
+        combo_set_sel(self.c.group, 0);
+        self.c.clean = mk(
+            "BUTTON",
+            "Limpar cabeça (1 vez)",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            802,
+            380,
+            150,
+            34,
+            ID_CLEAN,
+        );
+        self.c.strength_info = mk("STATIC", "", SS_LEFT, 24, 420, 928, 36, 0);
+        let lbl_auto = mk(
+            "STATIC",
+            "Limpezas automáticas:",
+            SS_LEFT,
+            24,
+            470,
+            170,
+            22,
+            0,
+        );
+        self.c.count = mk(
+            "EDIT",
+            "3",
+            ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP,
+            198,
+            466,
+            52,
+            26,
+            ID_COUNT,
+        );
+        let lbl_times = mk(
+            "STATIC",
+            "vezes, com intervalo entre",
+            SS_LEFT,
+            258,
+            470,
+            190,
+            22,
+            0,
+        );
+        self.c.min = mk(
+            "EDIT",
+            "90",
+            ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP,
+            452,
+            466,
+            58,
+            26,
+            ID_MIN,
+        );
+        let lbl_and = mk("STATIC", "e", SS_LEFT, 518, 470, 18, 22, 0);
+        self.c.max = mk(
+            "EDIT",
+            "120",
+            ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP,
+            542,
+            466,
+            58,
+            26,
+            ID_MAX,
+        );
+        let lbl_secs = mk("STATIC", "segundos", SS_LEFT, 608, 470, 80, 22, 0);
+        self.c.nozzle_after = mk(
+            "BUTTON",
+            "imprimir teste de bicos no final",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            24,
+            504,
+            320,
+            26,
+            ID_NOZZLE_AFTER,
+        );
+        set_checked(self.c.nozzle_after, true);
+        self.c.auto = mk(
+            "BUTTON",
+            "Iniciar limpezas automáticas",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            24,
+            540,
+            280,
+            34,
+            ID_AUTO,
+        );
+        self.c.stop = mk(
+            "BUTTON",
+            "Parar",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            316,
+            540,
+            110,
+            34,
+            ID_STOP,
+        );
+        self.c.auto_status = mk("STATIC", "", SS_LEFT, 24, 586, 928, 44, 0);
+        self.c.head_group = vec![
+            self.c.nozzle,
+            lbl_strength,
+            self.c.strength,
+            lbl_group,
+            self.c.group,
+            self.c.clean,
+            self.c.strength_info,
+            lbl_auto,
+            self.c.count,
+            lbl_times,
+            self.c.min,
+            lbl_and,
+            self.c.max,
+            lbl_secs,
+            self.c.nozzle_after,
+            self.c.auto,
+            self.c.stop,
+            self.c.auto_status,
+        ];
+
+        // Aba Registro
+        self.c.log = mk(
+            "EDIT",
+            "",
+            ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_BORDER,
+            24,
+            332,
+            928,
+            340,
+            0,
+        );
+        self.c.status = mk("STATIC", "Pronto.", SS_LEFT, 16, 708, 944, 22, 0);
+
+        self.c.all = all;
+        self.layout = layout;
+        let normal = font(-14, 400, "Segoe UI");
+        for hwnd in &self.c.all {
+            unsafe { SendMessageW(*hwnd, WM_SETFONT, normal as Wparam, 1) };
+        }
+        let title_font = font(-24, 700, "Segoe UI");
+        unsafe { SendMessageW(title, WM_SETFONT, title_font as Wparam, 1) };
+        let headline_font = font(-20, 700, "Segoe UI");
+        unsafe { SendMessageW(self.c.headline, WM_SETFONT, headline_font as Wparam, 1) };
+        let log_font = font(-13, 400, "Consolas");
+        unsafe { SendMessageW(self.c.log, WM_SETFONT, log_font as Wparam, 1) };
+        // Tema visual do Windows nos controles comuns (sem manifesto).
+        for hwnd in [self.c.tabs, self.c.counters, self.c.progress] {
+            unsafe { SetWindowTheme(hwnd, wide("Explorer").as_ptr(), std::ptr::null()) };
+        }
+        self.show_tab(0);
+    }
+
+    fn show_tab(&mut self, index: usize) {
+        for hwnd in &self.c.pads_group {
+            show(*hwnd, index == 0);
+        }
+        for hwnd in &self.c.head_group {
+            show(*hwnd, index == 1);
+        }
+        show(self.c.log, index == 2);
+    }
+
+    /// Redimensiona proporcionalmente a partir do tamanho original
+    /// (980x742 de área útil), sem deixar a janela menor que o mínimo.
+    fn layout_controls(&mut self, width: i32, height: i32) {
+        if self.layout.is_empty() || width <= 0 || height <= 0 {
+            return;
+        }
+        let sx = width as f64 / 980.0;
+        let sy = height as f64 / 742.0;
+        for (hwnd, x, y, w, h) in &self.layout {
+            unsafe {
+                MoveWindow(
+                    *hwnd,
+                    (*x as f64 * sx).round() as i32,
+                    (*y as f64 * sy).round() as i32,
+                    ((*w as f64 * sx).round() as i32).max(8),
+                    ((*h as f64 * sy).round() as i32).max(8),
+                    1,
+                );
+            }
+        }
+    }
+}
+
+impl App {
+    fn log(&mut self, msg: &str) {
+        let line = format!("[{}] {}", clock_hms(), msg);
+        append_log_file(&data_folder(), &format!("{} {}", timestamp(), line));
+        unsafe {
+            SendMessageW(self.c.log, EM_SETSEL, usize::MAX, -1);
+            SendMessageW(
+                self.c.log,
+                EM_REPLACESEL,
+                0,
+                wide(&format!("{line}\r\n")).as_ptr() as Lparam,
+            );
+        }
+    }
+
+    fn selected_device(&self) -> Option<DeviceEntry> {
+        let index = combo_sel(self.c.device);
+        if index < 0 {
+            None
+        } else {
+            self.devices.get(index as usize).cloned()
+        }
+    }
+
+    fn current_read_key(&self) -> Option<String> {
+        self.selected_device()
+            .map(|dev| read_key(&dev, &self.state.model))
+    }
+
+    fn selected_strength(&self) -> CleaningStrength {
+        match combo_sel(self.c.strength) {
+            1 => CleaningStrength::Media,
+            2 => CleaningStrength::Forte,
+            _ => CleaningStrength::Fraca,
+        }
+    }
+
+    fn selected_group(&self) -> CleaningGroup {
+        match combo_sel(self.c.group) {
+            1 => CleaningGroup::Preto,
+            2 => CleaningGroup::Coloridas,
+            _ => CleaningGroup::Todas,
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.state.model = get_text(self.c.model);
+        self.state.has_device = self.selected_device().is_some();
+        let (headline, next) = self.state.headline();
+        set_text(self.c.headline, &headline);
+        set_text(self.c.next, &next);
+        set_text(self.c.steps, &self.state.steps_text());
+        set_text(self.c.support, &model_support_text(&self.state.model));
+        let detected = self
+            .selected_device()
+            .map(|d| d.model_name())
+            .unwrap_or_default();
+        set_text(
+            self.c.detected,
+            &format!(
+                "Detectado: {}",
+                if detected.is_empty() {
+                    "—".to_string()
+                } else {
+                    format!("EPSON {detected}")
+                }
+            ),
+        );
+        let serial = self.selected_device().and_then(|d| d.serial());
+        set_text(
+            self.c.serial,
+            &format!(
+                "Nº de série: {}",
+                serial.as_deref().unwrap_or("não informado")
+            ),
+        );
+        set_text(
+            self.c.strength_info,
+            &strength_info(self.selected_strength(), self.selected_group()),
+        );
+        let busy = self.state.busy;
+        let key = self.current_read_key();
+        enable(self.c.read, self.state.can_read());
+        enable(self.c.reset, self.state.can_reset(key.as_deref()));
+        enable(self.c.save, !busy && self.last_cells.is_some());
+        enable(self.c.restore, self.state.can_restore());
+        enable(
+            self.c.dump,
+            !busy
+                && self.state.has_device
+                && self
+                    .state
+                    .spec()
+                    .map(|(s, _)| s.can_read())
+                    .unwrap_or(false),
+        );
+        enable(self.c.ink, !busy);
+        enable(self.c.folder, !busy);
+        enable(self.c.nozzle, self.state.can_head());
+        enable(self.c.clean, self.state.can_head());
+        enable(self.c.auto, self.state.can_head());
+        enable(self.c.stop, busy && self.cancellable);
+        enable(self.c.search, !busy);
+        enable(self.c.rb_usb, !busy);
+        enable(self.c.rb_net, !busy);
+        enable(self.c.device, !busy);
+        enable(self.c.model, !busy);
+        enable(self.c.update, !busy);
+        let net = checked(self.c.rb_net);
+        enable(self.c.ip, !busy && net);
+        enable(self.c.use_ip, !busy && net);
+        enable(self.c.strength, !busy);
+        enable(self.c.group, !busy);
+        enable(self.c.count, !busy);
+        enable(self.c.min, !busy);
+        enable(self.c.max, !busy);
+        enable(self.c.nozzle_after, !busy);
+        if !busy {
+            unsafe { SendMessageW(self.c.progress, PBM_SETPOS, 0, 0) };
+            set_text(self.c.status, "Pronto.");
+        }
+    }
+
+    fn clear_counters(&mut self) {
+        self.last_cells = None;
+        self.state.invalidate_read();
+        unsafe { SendMessageW(self.c.counters, LVM_DELETEALLITEMS, 0, 0) };
+    }
+
+    fn show_cells(&mut self, cells: &[CounterCell]) {
+        unsafe { SendMessageW(self.c.counters, LVM_DELETEALLITEMS, 0, 0) };
+        for (i, cell) in cells.iter().enumerate() {
+            let values = [
+                translate_desc(&cell.desc),
+                cell.current
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "não lido".to_string()),
+                cell.reset_value.to_string(),
+                counter_situation(cell).to_string(),
+                format!("0x{:04X}", cell.addr),
+            ];
+            let mut text = wide(&values[0]);
+            let item = LvItemW {
+                mask: 1, // LVIF_TEXT
+                item: i as i32,
+                sub_item: 0,
+                state: 0,
+                state_mask: 0,
+                text: text.as_mut_ptr(),
+                text_max: 0,
+                image: 0,
+                lparam: 0,
+                indent: 0,
+                group_id: 0,
+                columns: 0,
+                columns_ptr: std::ptr::null_mut(),
+                col_fmt: std::ptr::null_mut(),
+                group: 0,
+            };
+            unsafe {
+                SendMessageW(
+                    self.c.counters,
+                    LVM_INSERTITEMW,
+                    0,
+                    &item as *const _ as Lparam,
+                );
+            }
+            for (sub, value) in values.iter().enumerate().skip(1) {
+                let mut text = wide(value);
+                let item = LvItemW {
+                    mask: 1,
+                    item: i as i32,
+                    sub_item: sub as i32,
+                    state: 0,
+                    state_mask: 0,
+                    text: text.as_mut_ptr(),
+                    text_max: 0,
+                    image: 0,
+                    lparam: 0,
+                    indent: 0,
+                    group_id: 0,
+                    columns: 0,
+                    columns_ptr: std::ptr::null_mut(),
+                    col_fmt: std::ptr::null_mut(),
+                    group: 0,
+                };
+                unsafe {
+                    SendMessageW(
+                        self.c.counters,
+                        LVM_SETITEMTEXTW,
+                        i,
+                        &item as *const _ as Lparam,
+                    );
+                }
+            }
+        }
+    }
+
+    fn begin_busy(&mut self, what: &str, cancellable: bool) {
+        self.state.busy = true;
+        self.state.busy_what = what.to_string();
+        self.cancellable = cancellable;
+        self.cancel.store(false, Ordering::Relaxed);
+        set_text(self.c.status, &format!("{what}..."));
+        self.refresh();
+    }
+
+    fn end_busy(&mut self) {
+        self.state.busy = false;
+        self.cancellable = false;
+        self.refresh();
+        if self.close_after_done {
+            unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+
+    fn spawn<F>(&mut self, what: &str, cancellable: bool, work: F)
+    where
+        F: FnOnce(mpsc::Sender<Event>, Arc<AtomicBool>) + Send + 'static,
+    {
+        self.begin_busy(what, cancellable);
+        let tx = self.tx.clone();
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || work(tx, cancel));
+    }
+
+    fn on_device_changed(&mut self) {
+        self.clear_counters();
+        if let Some(dev) = self.selected_device() {
+            let model = dev.model_name();
+            if !model.is_empty() {
+                set_text(self.c.model, &model);
+            }
+        }
+        self.refresh();
+    }
+
+    fn search(&mut self) {
+        let usb = checked(self.c.rb_usb);
+        self.devices.clear();
+        unsafe { SendMessageW(self.c.device, CB_RESETCONTENT, 0, 0) };
+        self.clear_counters();
+        self.log(if usb {
+            "Procurando impressoras USB..."
+        } else {
+            "Procurando impressoras na rede (instaladas no Windows + SNMP)..."
+        });
+        self.spawn("Procurando impressoras", false, move |tx, _cancel| {
+            let log_tx = tx.clone();
+            let log = move |m: String| {
+                let _ = log_tx.send(Event::Log(m));
+            };
+            let list: Vec<DeviceEntry> = if usb {
+                let installed = crate::windows_discovery::installed_printers();
+                crate::windows_usb::UsbPrintDevice::enumerate()
+                    .into_iter()
+                    .filter_map(|info| {
+                        log(format!(
+                            "USB: {}",
+                            info.id1284
+                                .as_deref()
+                                .map(redact_serial)
+                                .unwrap_or_else(|| "(sem ID)".to_string())
+                        ));
+                        let mut dev = DeviceEntry::usb(info.device_path, info.id1284);
+                        dev.serial = dev.serial();
+                        // Nome instalado no Windows quando o modelo bate.
+                        let model = dev.model_name();
+                        if !model.is_empty() {
+                            dev.installed_name = installed
+                                .iter()
+                                .find(|i| {
+                                    i.kind == InstalledKind::Usb
+                                        && crate::modeldb::normalize(&i.name) == model
+                                })
+                                .map(|i| i.name.clone());
+                        }
+                        if dev.looks_epson() || dev.id1284.is_none() {
+                            Some(dev)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                // Primeiro as instaladas no Windows (TCP/IP/WSD), depois a
+                // descoberta SNMP (broadcast global + sub-redes), sem repetir IP.
+                let mut list = installed_network_devices(&log);
+                for (ip, descr) in snmp::discover(Duration::from_millis(2500), "public") {
+                    if list.iter().any(|d| d.ip == Some(ip)) {
+                        continue;
+                    }
+                    log(format!("Rede: {ip} -> {descr}"));
+                    let mut dev = DeviceEntry::network(ip);
+                    dev.descr = Some(descr);
+                    fill_network_id(&mut dev);
+                    if dev.looks_epson() {
+                        list.push(dev);
+                    }
+                }
+                list
+            };
+            let empty_msg = if usb {
+                "Nenhuma impressora USB encontrada. Confira o cabo, se ela está ligada e se aparece em 'Impressoras e scanners'."
+            } else {
+                "Nenhuma impressora encontrada na rede. Digite o IP dela (aparece na folha de status de rede) e clique em 'Usar este IP'."
+            }
+            .to_string();
+            let _ = tx.send(Event::Devices {
+                list,
+                append: false,
+                empty_msg,
+            });
+        });
+    }
+
+    fn use_ip(&mut self) {
+        let ip = match parse_ip(&get_text(self.c.ip)) {
+            Ok(ip) => ip,
+            Err(e) => {
+                msgbox(self.hwnd, &e, "IP", MB_OK | MB_ICONINFORMATION);
+                return;
+            }
+        };
+        self.log(&format!("Conectando em {ip}..."));
+        self.spawn("Conectando", false, move |tx, _cancel| {
+            let log_tx = tx.clone();
+            let log = move |m: String| {
+                let _ = log_tx.send(Event::Log(m));
+            };
+            let list = probe_ip(ip, &log).into_iter().collect();
+            let _ = tx.send(Event::Devices {
+                list,
+                append: true,
+                empty_msg: format!(
+                    "{ip} não respondeu ao SNMP (verifique o IP e se o SNMP está ativado na impressora)."
+                ),
+            });
+        });
+    }
+
+    fn counter_op(&mut self, kind: &str) {
+        let Some(mut dev) = self.selected_device() else {
+            return;
+        };
+        let Some((spec, name)) = self.state.spec() else {
+            return;
+        };
+        if kind == "reset" {
+            let detected = dev.model_name();
+            if !detected.is_empty()
+                && modeldb::find(&detected).map(|(s, _)| s as *const _)
+                    != Some(spec as *const _)
+                && msgbox(
+                    self.hwnd,
+                    &format!(
+                        "A impressora se identificou como \"{detected}\", mas o modelo escolhido é \"{name}\", que usa outros endereços.\n\nGravar com o modelo errado pode alterar outros ajustes da impressora. Continuar mesmo assim?"
+                    ),
+                    "Modelo diferente",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) != IDYES
+            {
+                return;
+            }
+            if msgbox(
+                self.hwnd,
+                &format!(
+                    "Isto vai zerar os contadores de tinta descartada da impressora EPSON {name}.\n\n• Zerar o contador NÃO esvazia as almofadas. Se elas estiverem cheias, troque-as ou instale um reservatório externo, senão a tinta pode vazar.\n• Um backup dos valores atuais será salvo antes da gravação.\n• Não desligue a impressora nem o cabo durante o processo.\n\nContinuar?"
+                ),
+                "Confirmar reset",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) != IDYES
+            {
+                return;
+            }
+        }
+        if kind == "dump"
+            && msgbox(
+                self.hwnd,
+                "Salvar um dump de diagnóstico da EEPROM (somente leitura, nada é gravado na impressora)?\n\nPara descobrir onde ficam os contadores de nível de tinta: salve um dump ANTES de resetar o nível pelo painel, resete, salve outro DEPOIS e compare os arquivos.",
+                "Dump da EEPROM",
+                MB_OKCANCEL | MB_ICONQUESTION,
+            ) != IDOK
+        {
+            return;
+        }
+        let key = read_key(&dev, &name);
+        let title = match kind {
+            "read" => "Lendo contadores",
+            "reset" => "Zerando contadores",
+            _ => "Lendo EEPROM",
+        };
+        self.log(&format!("--- {title} ({name}) ---"));
+        let kind = kind.to_string();
+        self.spawn(title, false, move |tx, _cancel| {
+            let log_tx = tx.clone();
+            let log = move |m: String| {
+                let _ = log_tx.send(Event::Log(m));
+            };
+            let mut io = TargetIo::new(dev.clone(), Some(tx.clone()));
+            let result = match io.ctrl(&log) {
+                Ok(channel) => match kind.as_str() {
+                    "read" => service::read_counters(&mut dev, spec, channel, &log),
+                    "reset" => service::reset_counters(
+                        &dev,
+                        spec,
+                        &name,
+                        channel,
+                        &data_folder(),
+                        &timestamp(),
+                        &log,
+                    ),
+                    _ => service::dump_eeprom(
+                        &dev,
+                        spec,
+                        &name,
+                        channel,
+                        &data_folder(),
+                        &timestamp(),
+                        &log,
+                    ),
+                },
+                Err(e) => OperationResult {
+                    ok: false,
+                    message: e,
+                    cells: Vec::new(),
+                    backup_file: None,
+                },
+            };
+            let _ = tx.send(Event::Counters {
+                dev,
+                mark_read: kind == "read" && result.ok,
+                result,
+                key,
+                title: title.to_string(),
+            });
+        });
+    }
+
+    fn restore(&mut self) {
+        let Some(dev) = self.selected_device() else {
+            return;
+        };
+        let Some((spec, name)) = self.state.spec() else {
+            return;
+        };
+        let Some(path) = open_file_dialog(self.hwnd) else {
+            return;
+        };
+        let head = std::fs::read_to_string(&path)
+            .map(|text| text.lines().take(4).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+        if msgbox(
+            self.hwnd,
+            &format!("Gravar na impressora ({name}) os valores deste backup?\n\n{head}"),
+            "Restaurar backup",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            return;
+        }
+        self.log("--- Restaurando backup ---");
+        self.spawn("Restaurando backup", false, move |tx, _cancel| {
+            let log_tx = tx.clone();
+            let log = move |m: String| {
+                let _ = log_tx.send(Event::Log(m));
+            };
+            let result = (|| -> Result<OperationResult, String> {
+                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let values = service::load_backup_text(&text);
+                let mut io = TargetIo::new(dev, Some(tx.clone()));
+                let channel = io.ctrl(&log)?;
+                Ok(service::restore_backup(spec, &values, channel, &log))
+            })();
+            match result {
+                Ok(r) => {
+                    let _ = tx.send(Event::Message {
+                        title: "Restaurar".to_string(),
+                        text: r.message,
+                        ok: r.ok,
+                        show_dialog: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Failed(e));
+                }
+            }
+        });
+    }
+}
+
+impl App {
+    fn confirm_power(&self, title: &str, intro: &str) -> bool {
+        msgbox(
+            self.hwnd,
+            &power_checklist_text(intro),
+            title,
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+
+    fn nozzle(&mut self) {
+        let Some(dev) = self.selected_device() else {
+            return;
+        };
+        if msgbox(
+            self.hwnd,
+            "Coloque uma folha A4 na impressora.\n\nImprimir o teste de bicos agora?",
+            "Teste de bicos",
+            MB_OKCANCEL | MB_ICONINFORMATION,
+        ) != IDOK
+        {
+            return;
+        }
+        self.log("--- Teste de bicos ---");
+        self.spawn("Teste de bicos", true, move |tx, cancel| {
+            run_head_worker(tx, cancel, dev, None);
+        });
+    }
+
+    fn clean(&mut self, automatic: bool) {
+        let Some(dev) = self.selected_device() else {
+            return;
+        };
+        let strength = self.selected_strength();
+        let group = self.selected_group();
+        let plan = if automatic {
+            let parsed = (|| -> Result<CleaningPlan, String> {
+                Ok(CleaningPlan {
+                    strength,
+                    group,
+                    count: parse_u32_field(&get_text(self.c.count), "Quantidade")?,
+                    min_interval_secs: parse_u32_field(&get_text(self.c.min), "Intervalo mínimo")?,
+                    max_interval_secs: parse_u32_field(&get_text(self.c.max), "Intervalo máximo")?,
+                    nozzle_after: checked(self.c.nozzle_after),
+                })
+            })();
+            match parsed {
+                Ok(plan) => plan,
+                Err(e) => {
+                    msgbox(
+                        self.hwnd,
+                        &e,
+                        "Limpezas automáticas",
+                        MB_OK | MB_ICONWARNING,
+                    );
+                    return;
+                }
+            }
+        } else {
+            CleaningPlan {
+                strength,
+                group,
+                count: 1,
+                min_interval_secs: 0,
+                max_interval_secs: 0,
+                nozzle_after: false,
+            }
+        };
+        if let Err(e) = validate_cleaning_plan(&plan) {
+            msgbox(
+                self.hwnd,
+                &e,
+                if automatic {
+                    "Limpezas automáticas"
+                } else {
+                    "Limpeza da cabeça"
+                },
+                MB_OK | MB_ICONWARNING,
+            );
+            return;
+        }
+        let title = if automatic {
+            "Limpezas automáticas"
+        } else {
+            "Limpeza da cabeça"
+        };
+        let intro = format!(
+            "Fazer {} limpeza(s) da cabeça, força {}, {}{}. Leva alguns minutos e não desligue a impressora enquanto ela estiver trabalhando.{}",
+            plan.count,
+            strength.name_pt(),
+            group.name_pt(),
+            if plan.nozzle_after {
+                ", e imprimir o teste de bicos no final (deixe uma folha A4 na impressora)"
+            } else {
+                ""
+            },
+            if strength == CleaningStrength::Fraca {
+                ""
+            } else {
+                "\n\nAtenção: power cleaning gasta bastante tinta, pode esvaziar um tanque e transbordar a almofada de descarte."
+            }
+        );
+        let confirmed = if plan.needs_power_checklist() {
+            self.confirm_power(title, &intro)
+        } else {
+            msgbox(
+                self.hwnd,
+                &format!("{intro}\n\nVocê pode parar a qualquer momento."),
+                title,
+                MB_OKCANCEL | MB_ICONQUESTION,
+            ) == IDOK
+        };
+        if !confirmed {
+            return;
+        }
+        self.log(&format!(
+            "--- {title}: {} vez(es), força {}, {} ---",
+            plan.count,
+            strength.name_pt(),
+            group.name_pt()
+        ));
+        self.spawn(title, true, move |tx, cancel| {
+            run_head_worker(tx, cancel, dev, Some(plan));
+        });
+    }
+
+    fn check_update(&mut self) {
+        self.log("Procurando atualização no GitHub...");
+        self.spawn("Procurando atualização", false, move |tx, _cancel| {
+            let result = (|| -> Result<Option<Release>, String> {
+                let current = update::Version::parse(update::CURRENT_VERSION)
+                    .ok_or_else(|| "versão atual inválida".to_string())?;
+                let mut client = update::SystemHttpClient;
+                update::check_latest(&mut client, &update::latest_release_api_url(), &current)
+            })();
+            let _ = tx.send(Event::UpdateChecked(result));
+        });
+    }
+
+    fn install_update(&mut self, release: Release) {
+        self.log(&format!("Baixando atualização {}...", release.tag));
+        self.spawn("Instalando atualização", false, move |tx, _cancel| {
+            let result = (|| -> Result<String, String> {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let mut client = update::SystemHttpClient;
+                update::download_and_install(&mut client, &release, &exe)?;
+                Ok(release.tag.clone())
+            })();
+            let _ = tx.send(Event::UpdateInstalled(result));
+        });
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Log(msg) => self.log(&msg),
+            Event::Progress(text) => {
+                set_text(self.c.headline, &text);
+                set_text(self.c.status, &text);
+                set_text(self.c.auto_status, &text);
+            }
+            Event::AskSecondPower(reply) => {
+                let confirmed = self.confirm_power(
+                    "Segunda power cleaning",
+                    "A primeira power cleaning terminou. Antes da segunda, confira visualmente os tanques, a almofada/reservatório e se não apareceu vazamento.",
+                );
+                let _ = reply.send(confirmed);
+            }
+            Event::Devices {
+                list,
+                append,
+                empty_msg,
+            } => {
+                if list.is_empty() {
+                    self.log(&empty_msg);
+                    msgbox(
+                        self.hwnd,
+                        &empty_msg,
+                        "Impressoras",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                } else {
+                    if !append {
+                        self.devices.clear();
+                        unsafe { SendMessageW(self.c.device, CB_RESETCONTENT, 0, 0) };
+                    }
+                    for dev in list {
+                        combo_add(self.c.device, &dev.to_string());
+                        self.devices.push(dev);
+                    }
+                    combo_set_sel(self.c.device, (self.devices.len() - 1) as i32);
+                    self.log(&format!(
+                        "{} impressora(s) encontrada(s).",
+                        self.devices.len()
+                    ));
+                    self.on_device_changed();
+                }
+                self.end_busy();
+            }
+            Event::Counters {
+                dev,
+                result,
+                key,
+                title,
+                mark_read,
+            } => {
+                // Atualiza identificação/serial aprendidos na operação.
+                if let Some(slot) = self
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.kind == dev.kind && d.ip == dev.ip && d.usb_path == dev.usb_path)
+                {
+                    if dev.id1284.is_some() {
+                        slot.id1284 = dev.id1284.clone();
+                    }
+                    if dev.serial().is_some() {
+                        slot.serial = dev.serial();
+                    }
+                }
+                if title != "Lendo EEPROM" {
+                    self.show_cells(&result.cells);
+                }
+                self.log(&result.message);
+                if let Some(file) = &result.backup_file {
+                    self.log(&format!("Arquivo: {}", file.display()));
+                }
+                if mark_read {
+                    self.last_cells = Some(result.cells.clone());
+                    self.state.counters_read = true;
+                    self.state.last_read_key = Some(key);
+                } else if title == "Zerando contadores" {
+                    if result.ok {
+                        self.last_cells = Some(result.cells.clone());
+                        self.state.counters_read = true;
+                        self.state.last_read_key = Some(key);
+                    } else {
+                        self.state.invalidate_read();
+                    }
+                }
+                let text = match &result.backup_file {
+                    Some(file) => format!("{}\n\nBackup: {}", result.message, file.display()),
+                    None => result.message.clone(),
+                };
+                msgbox(
+                    self.hwnd,
+                    &text,
+                    &title,
+                    MB_OK
+                        | if result.ok {
+                            MB_ICONINFORMATION
+                        } else {
+                            MB_ICONWARNING
+                        },
+                );
+                self.end_busy();
+            }
+            Event::Message {
+                title,
+                text,
+                ok,
+                show_dialog,
+            } => {
+                self.log(&text);
+                set_text(self.c.auto_status, &text);
+                if title == "Restaurar" {
+                    self.clear_counters();
+                }
+                if show_dialog {
+                    msgbox(
+                        self.hwnd,
+                        &text,
+                        &title,
+                        MB_OK
+                            | if ok {
+                                MB_ICONINFORMATION
+                            } else {
+                                MB_ICONWARNING
+                            },
+                    );
+                }
+                self.end_busy();
+            }
+            Event::UpdateChecked(result) => match result {
+                Ok(None) => {
+                    self.log("Você já está na versão mais recente.");
+                    msgbox(
+                        self.hwnd,
+                        &format!(
+                            "Você já está na versão mais recente ({}).",
+                            update::CURRENT_VERSION
+                        ),
+                        "Atualização",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                    self.end_busy();
+                }
+                Ok(Some(release)) => {
+                    self.log(&format!("Nova versão disponível: {}.", release.tag));
+                    let install = msgbox(
+                            self.hwnd,
+                            &format!(
+                                "Nova versão disponível: {} (atual: {}).\n\nBaixar e instalar agora? O programa confere a integridade do arquivo antes de trocar o executável.",
+                                release.tag,
+                                update::CURRENT_VERSION
+                            ),
+                            "Atualização",
+                            MB_YESNO | MB_ICONQUESTION,
+                        ) == IDYES;
+                    self.end_busy();
+                    if install {
+                        self.install_update(release);
+                    }
+                }
+                Err(e) => {
+                    self.log(&format!("ERRO: {e}"));
+                    msgbox(self.hwnd, &e, "Atualização", MB_OK | MB_ICONERROR);
+                    self.end_busy();
+                }
+            },
+            Event::UpdateInstalled(result) => {
+                match result {
+                    Ok(tag) => {
+                        self.log(&format!("Atualizado para {tag}."));
+                        msgbox(
+                            self.hwnd,
+                            &format!(
+                                "Atualizado para {tag}. Feche e abra o programa para usar a nova versão."
+                            ),
+                            "Atualização",
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                    Err(e) => {
+                        self.log(&format!("ERRO: {e}"));
+                        msgbox(self.hwnd, &e, "Atualização", MB_OK | MB_ICONERROR);
+                    }
+                }
+                self.end_busy();
+            }
+            Event::Failed(e) => {
+                self.log(&format!("ERRO: {e}"));
+                set_text(self.c.auto_status, "Parado. Veja o registro.");
+                msgbox(self.hwnd, &e, "Reprint Reset", MB_OK | MB_ICONERROR);
+                self.end_busy();
+            }
+        }
+    }
+
+    fn poll_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.handle_event(event);
+            if self.close_after_done && !self.state.busy {
+                break;
+            }
+        }
+        if self.state.busy {
+            self.progress_tick = (self.progress_tick + 4) % 100;
+            unsafe {
+                SendMessageW(self.c.progress, PBM_SETPOS, self.progress_tick, 0);
+            }
+        }
+    }
+
+    fn command(&mut self, id: i32, notify: u32) {
+        match id {
+            ID_USB | ID_NET => self.refresh(),
+            ID_SEARCH => self.search(),
+            ID_USE_IP => self.use_ip(),
+            ID_DEVICE if notify == CBN_SELCHANGE => self.on_device_changed(),
+            ID_MODEL if notify == CBN_SELCHANGE || notify == EN_CHANGE => {
+                let model = get_text(self.c.model);
+                if model != self.state.model {
+                    self.state.model = model;
+                    let key = self.current_read_key();
+                    if self.state.last_read_key.as_deref() != key.as_deref() {
+                        self.state.invalidate_read();
+                    }
+                }
+                self.refresh();
+            }
+            ID_STRENGTH | ID_GROUP if notify == CBN_SELCHANGE => self.refresh(),
+            ID_UPDATE => self.check_update(),
+            ID_READ => self.counter_op("read"),
+            ID_RESET => self.counter_op("reset"),
+            ID_DUMP => self.counter_op("dump"),
+            ID_SAVE => {
+                if let (Some(dev), Some(cells)) = (self.selected_device(), self.last_cells.clone())
+                {
+                    let name = self
+                        .state
+                        .spec()
+                        .map(|(_, n)| n)
+                        .unwrap_or_else(|| self.state.model.clone());
+                    match service::save_backup(
+                        &data_folder(),
+                        &name,
+                        &dev,
+                        &cells,
+                        "leitura",
+                        &timestamp(),
+                    ) {
+                        Ok(file) => {
+                            self.log(&format!("Leitura salva em {}", file.display()));
+                            set_text(self.c.status, "Leitura salva.");
+                        }
+                        Err(e) => {
+                            msgbox(
+                                self.hwnd,
+                                &e.to_string(),
+                                "Salvar leitura",
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    };
+                }
+            }
+            ID_RESTORE => self.restore(),
+            ID_FOLDER => {
+                let folder = data_folder();
+                let _ = std::fs::create_dir_all(&folder);
+                unsafe {
+                    ShellExecuteW(
+                        self.hwnd,
+                        wide("open").as_ptr(),
+                        wide(&folder.to_string_lossy()).as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOW,
+                    );
+                }
+            }
+            ID_INK => {
+                self.log("--- Reset dos níveis de tinta ---");
+                self.log("A impressora não mede a tinta dos tanques: é um contador estimado pelo uso. Encher os tanques não muda o contador; é preciso resetar o nível pelo painel.");
+                msgbox(
+                    self.hwnd,
+                    ink_levels_guide_text(),
+                    "Resetar níveis de tinta",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            ID_NOZZLE => self.nozzle(),
+            ID_CLEAN => self.clean(false),
+            ID_AUTO => self.clean(true),
+            ID_STOP => {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.log("Parando... (a limpeza já enviada termina na impressora; o programa não envia as próximas)");
+                set_text(self.c.auto_status, "Parando...");
+            }
+            ID_HELP => {
+                msgbox(
+                    self.hwnd,
+                    "1. Escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
+                    "Como usar",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            ID_ABOUT => {
+                msgbox(
+                    self.hwnd,
+                    &format!(
+                        "Reprint Reset {} (Rust)\n\nLê e zera os contadores de almofadas de tinta de impressoras Epson, por USB (IEEE 1284.4) ou rede (SNMP).\n\nBase de modelos: projeto reinkpy.\nLicença: GNU AGPL 3.0 ou posterior. Este programa é software livre e vem SEM GARANTIA. Quem distribuir o programa deve disponibilizar também o código-fonte.\n\nNão é um produto da Seiko Epson Corporation.",
+                        update::CURRENT_VERSION
+                    ),
+                    "Sobre",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_head_worker(
+    tx: mpsc::Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    dev: DeviceEntry,
+    plan: Option<CleaningPlan>,
+) {
+    let log_tx = tx.clone();
+    let log = move |m: String| {
+        let _ = log_tx.send(Event::Log(m));
+    };
+    let progress_tx = tx.clone();
+    let progress = move |m: String| {
+        let _ = progress_tx.send(Event::Progress(m));
+    };
+    let ask_tx = tx.clone();
+    let mut confirm_second = move || {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if ask_tx.send(Event::AskSecondPower(reply_tx)).is_err() {
+            return false;
+        }
+        reply_rx.recv().unwrap_or(false)
+    };
+    let mut pick = |min: u32, max: u32| random_interval(min, max);
+    let now = || now_parts();
+    let mut cb = SequenceCallbacks {
+        log: &log,
+        progress: &progress,
+        confirm_second_power: &mut confirm_second,
+        pick_interval: &mut pick,
+        now: &now,
+    };
+    let mut io = TargetIo::new(dev, Some(tx.clone()));
+    let config = SequenceConfig::default();
+    let result = match &plan {
+        Some(plan) => run_cleaning_sequence(&mut io, plan, &config, &cancel, &mut cb),
+        None => run_nozzle_check(&mut io, &config, &cancel, &mut cb),
+    };
+    match result {
+        Ok(outcome) => {
+            let text = match outcome {
+                crate::app_ops::SequenceOutcome::Completed { .. } => {
+                    "Concluído. Confira a folha do teste de bicos."
+                }
+                crate::app_ops::SequenceOutcome::StoppedBeforeSecondPower => {
+                    "Parado após a primeira power cleaning. Confira a impressora e o teste de bicos."
+                }
+                crate::app_ops::SequenceOutcome::Cancelled { .. } => {
+                    "Interrompido pelo usuário."
+                }
+            };
+            let _ = tx.send(Event::Message {
+                title: "Cabeça de impressão".to_string(),
+                text: text.to_string(),
+                ok: true,
+                show_dialog: false,
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(Event::Failed(e));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- arquivo
+
+#[repr(C)]
+struct OpenFileNameW {
+    struct_size: u32,
+    owner: Hwnd,
+    instance: isize,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_custom_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    def_ext: *const u16,
+    cust_data: Lparam,
+    hook: *mut std::ffi::c_void,
+    template_name: *const u16,
+    reserved: *mut std::ffi::c_void,
+    reserved_flags: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
+fn open_file_dialog(owner: Hwnd) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Backups do Reprint Reset (*.txt)\0*.txt\0Todos os arquivos\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut file = vec![0u16; 4096];
+    let initial = wide(&data_folder().to_string_lossy());
+    let title = wide("Escolha o backup a restaurar");
+    let mut ofn = OpenFileNameW {
+        struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        owner,
+        instance: 0,
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_custom_filter: 0,
+        filter_index: 1,
+        file: file.as_mut_ptr(),
+        max_file: file.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: initial.as_ptr(),
+        title: title.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_1000, // OFN_EXPLORER | OFN_FILEMUSTEXIST
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        cust_data: 0,
+        hook: std::ptr::null_mut(),
+        template_name: std::ptr::null(),
+        reserved: std::ptr::null_mut(),
+        reserved_flags: 0,
+        flags_ex: 0,
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&file[..len])))
+}
+
+// ---------------------------------------------------------------- entrada
+
+extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if !ptr.is_null() {
+            let app = &mut *ptr;
+            match msg {
+                WM_COMMAND => {
+                    let id = (wparam & 0xFFFF) as i32;
+                    let notify = ((wparam >> 16) & 0xFFFF) as u32;
+                    app.command(id, notify);
+                    return 0;
+                }
+                WM_NOTIFY => {
+                    let hdr = &*(lparam as *const NmHdr);
+                    if hdr.code == TCN_SELCHANGE {
+                        let index = SendMessageW(app.c.tabs, TCM_GETCURSEL, 0, 0);
+                        app.show_tab(index.max(0) as usize);
+                    }
+                    return 0;
+                }
+                WM_SIZE => {
+                    let width = (lparam & 0xFFFF) as i32;
+                    let height = ((lparam >> 16) & 0xFFFF) as i32;
+                    app.layout_controls(width, height);
+                    return 0;
+                }
+                WM_GETMINMAXINFO => {
+                    // MINMAXINFO: ptMinTrackSize fica nos deslocamentos 24/28.
+                    let info = lparam as *mut i32;
+                    *info.add(6) = 860;
+                    *info.add(7) = 680;
+                    return 0;
+                }
+                WM_TIMER => {
+                    app.poll_events();
+                    return 0;
+                }
+                WM_CLOSE => {
+                    if app.state.busy {
+                        if msgbox(
+                            hwnd,
+                            "Uma operação ainda está em andamento. Parar e fechar quando ela terminar?",
+                            "Reprint Reset",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                        ) == IDYES
+                        {
+                            app.cancel.store(true, Ordering::Relaxed);
+                            app.close_after_done = true;
+                        }
+                        return 0;
+                    }
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    unsafe {
+        // Double-click: esconde o console próprio (o exe também serve de CLI).
+        let mut processes = [0u32; 2];
+        if GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 {
+            let console = GetConsoleWindow();
+            if console != 0 {
+                ShowWindow(console, SW_HIDE);
+            }
+        }
+        // Consciência de DPI (texto nítido em telas escaladas).
+        if SetProcessDpiAwarenessContext(-4) == 0 {
+            SetProcessDPIAware();
+        }
+        let icc = InitCommonControlsEx {
+            size: std::mem::size_of::<InitCommonControlsEx>() as u32,
+            icc: ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES,
+        };
+        InitCommonControlsEx(&icc);
+        let class_name = wide("ReprintResetRustGui");
+        let wc = WndClassW {
+            style: 0,
+            wnd_proc: Some(wnd_proc),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: GetModuleHandleW(std::ptr::null()),
+            icon: 0,
+            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
+            background: 16, // COLOR_BTNFACE + 1 (fundo padrão de janela)
+            menu_name: std::ptr::null(),
+            class_name: class_name.as_ptr(),
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err("não consegui registrar a janela".to_string());
+        }
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            wide(&format!(
+                "Reprint Reset {} — almofadas e cabeça Epson",
+                update::CURRENT_VERSION
+            ))
+            .as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            996,
+            780,
+            0,
+            0,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            return Err("não consegui criar a janela".to_string());
+        }
+        let (tx, rx) = mpsc::channel();
+        let app = Box::leak(Box::new(App {
+            hwnd,
+            c: Controls::default(),
+            state: GuiState::default(),
+            devices: Vec::new(),
+            last_cells: None,
+            tx,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancellable: false,
+            close_after_done: false,
+            progress_tick: 0,
+            layout: Vec::new(),
+        }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
+        app.create_controls();
+        app.refresh();
+        app.log(&format!(
+            "Base de modelos: {} modelos conhecidos, {} com reset disponível.",
+            modeldb::count(),
+            modeldb::writable_count()
+        ));
+        app.log(&format!(
+            "Backups e registros ficam em: {}",
+            data_folder().display()
+        ));
+        SetTimer(hwnd, 1, 120, std::ptr::null_mut());
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        app.search();
+        let mut msg = Msg {
+            hwnd: 0,
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+        };
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
