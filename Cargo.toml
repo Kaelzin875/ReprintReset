@@ -1,0 +1,20 @@
+[package]
+name = "reprint-reset"
+version = "2.0.0-alpha.2"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Reset das almofadas e manutenção da cabeça de impressão Epson (versão em Rust)"
+
+[lib]
+name = "reprint_reset"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ReprintResetRust"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

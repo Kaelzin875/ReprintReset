@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! GET HTTPS pelo WinHTTP do Windows (para a atualização automática).
+//! Segue redirecionamentos HTTPS por padrão, como o download de assets do GitHub.
+
+#![cfg(windows)]
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+
+type Handle = *mut std::ffi::c_void;
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+#[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(
+        agent: *const u16,
+        access_type: u32,
+        proxy: *const u16,
+        proxy_bypass: *const u16,
+        flags: u32,
+    ) -> Handle;
+    fn WinHttpConnect(session: Handle, server: *const u16, port: u16, reserved: u32) -> Handle;
+    fn WinHttpOpenRequest(
+        connect: Handle,
+        verb: *const u16,
+        object: *const u16,
+        version: *const u16,
+        referrer: *const u16,
+        accept_types: *const *const u16,
+        flags: u32,
+    ) -> Handle;
+    fn WinHttpSendRequest(
+        request: Handle,
+        headers: *const u16,
+        headers_len: u32,
+        optional: *mut std::ffi::c_void,
+        optional_len: u32,
+        total_len: u32,
+        context: usize,
+    ) -> i32;
+    fn WinHttpReceiveResponse(request: Handle, reserved: *mut std::ffi::c_void) -> i32;
+    fn WinHttpQueryHeaders(
+        request: Handle,
+        info_level: u32,
+        name: *const u16,
+        buffer: *mut std::ffi::c_void,
+        buffer_len: *mut u32,
+        index: *mut u32,
+    ) -> i32;
+    fn WinHttpReadData(request: Handle, buffer: *mut u8, buffer_len: u32, read: *mut u32) -> i32;
+    fn WinHttpCloseHandle(handle: Handle) -> i32;
+    fn GetLastError() -> i32;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+struct OwnedHandle(Handle);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+pub fn get(url: &str) -> Result<Vec<u8>, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "atualização só aceita HTTPS".to_string())?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() {
+        return Err("URL de atualização inválida".into());
+    }
+    unsafe {
+        let session = OwnedHandle(WinHttpOpen(
+            wide("ReprintResetRust").as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err(format!("WinHttpOpen falhou ({})", GetLastError()));
+        }
+        let connect = OwnedHandle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0));
+        if connect.0.is_null() {
+            return Err(format!("WinHttpConnect falhou ({})", GetLastError()));
+        }
+        let request = OwnedHandle(WinHttpOpenRequest(
+            connect.0,
+            wide("GET").as_ptr(),
+            wide(path).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if request.0.is_null() {
+            return Err(format!("WinHttpOpenRequest falhou ({})", GetLastError()));
+        }
+        let headers = wide("Accept: application/vnd.github+json\r\n");
+        if WinHttpSendRequest(
+            request.0,
+            headers.as_ptr(),
+            u32::MAX, // -1: calcula o tamanho
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        ) == 0
+        {
+            return Err(format!("WinHttpSendRequest falhou ({})", GetLastError()));
+        }
+        if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
+            return Err(format!(
+                "WinHttpReceiveResponse falhou ({})",
+                GetLastError()
+            ));
+        }
+        let mut status: u32 = 0;
+        let mut status_len = 4u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut status as *mut u32 as *mut std::ffi::c_void,
+            &mut status_len,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(format!("WinHttpQueryHeaders falhou ({})", GetLastError()));
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("GitHub respondeu HTTP {status}"));
+        }
+        let mut body = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            let mut read: u32 = 0;
+            if WinHttpReadData(request.0, buf.as_mut_ptr(), buf.len() as u32, &mut read) == 0 {
+                return Err(format!("WinHttpReadData falhou ({})", GetLastError()));
+            }
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..read as usize]);
+            if body.len() > 64 * 1024 * 1024 {
+                return Err("download grande demais; atualização cancelada".into());
+            }
+        }
+        Ok(body)
+    }
+}

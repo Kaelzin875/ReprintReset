@@ -1,0 +1,17 @@
+/target
+# Nunca publicar dados de clientes, impressoras ou da bancada
+*.log
+registro.log
+dump_eeprom_*.txt
+backup_*.txt
+clientes*
+*clientes*.db
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+*.key
+*.pem
+*token*
+*senha*

@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Reprint Reset em Rust: reset das almofadas e manutenção da cabeça Epson.
+//!
+//! Port da versão C# 1.1.1, sem dependências externas (só a biblioteca padrão):
+//! base de modelos do reinkpy, EPSON-CTRL por USB/D4 (Windows) ou SNMP,
+//! manutenção remote mode (CH/NC) por USB ou rede (RAW 9100 / LPR 515).
+
+pub mod d4;
+pub mod epson;
+pub mod maintenance;
+pub mod modeldb;
+mod modeldb_generated;
+pub mod netmaint;
+pub mod service;
+pub mod snmp;
+pub mod update;
+#[cfg(windows)]
+pub mod windows_http;
+#[cfg(windows)]
+pub mod windows_usb;
