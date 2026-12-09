@@ -60,7 +60,6 @@ const LVS_REPORT: u32 = 1;
 const LVS_SINGLESEL: u32 = 4;
 const LVS_SHOWSELALWAYS: u32 = 8;
 const PBS_SMOOTH: u32 = 1;
-const CW_USEDEFAULT: i32 = -2147483648;
 const SW_SHOW: i32 = 5;
 const SW_HIDE: i32 = 0;
 const WM_DESTROY: u32 = 2;
@@ -87,7 +86,7 @@ const PBM_SETPOS: u32 = 0x0402;
 const PBM_SETRANGE32: u32 = 0x0406;
 const TCM_INSERTITEMW: u32 = 0x133E;
 const TCM_GETCURSEL: u32 = 0x130B;
-const TCN_SELCHANGE: isize = -551;
+const TCN_SELCHANGE: i32 = -551;
 const LVM_INSERTCOLUMNW: u32 = 0x1061;
 const LVM_INSERTITEMW: u32 = 0x104D;
 const LVM_SETITEMTEXTW: u32 = 0x1074;
@@ -216,7 +215,9 @@ struct LvItemW {
 struct NmHdr {
     hwnd_from: Hwnd,
     id_from: usize,
-    code: isize,
+    // NMHDR.code é UINT de 32 bits; ler como isize pegava o padding e a
+    // comparação com TCN_SELCHANGE (-551) nunca batia, travando as abas.
+    code: i32,
 }
 
 #[link(name = "user32")]
@@ -2393,8 +2394,8 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam
                 WM_GETMINMAXINFO => {
                     // MINMAXINFO: ptMinTrackSize fica nos deslocamentos 24/28.
                     let info = lparam as *mut i32;
-                    *info.add(6) = 860;
-                    *info.add(7) = 680;
+                    *info.add(6) = 820;
+                    *info.add(7) = 640;
                     return 0;
                 }
                 WM_TIMER => {
@@ -2473,10 +2474,10 @@ pub fn run() -> Result<(), String> {
             ))
             .as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            996,
-            780,
+            10,
+            10,
+            960,
+            740,
             0,
             0,
             GetModuleHandleW(std::ptr::null()),
