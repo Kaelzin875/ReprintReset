@@ -219,7 +219,7 @@ fn request_once(
             return Err(format!("WinHttpQueryHeaders falhou ({})", GetLastError()));
         }
         if !(200..300).contains(&status) {
-            return Err(format!("GitHub respondeu HTTP {status}"));
+            return Err(format!("servidor respondeu HTTP {status}"));
         }
         let mut body = Vec::new();
         let mut buf = [0u8; 16384];

@@ -49,13 +49,15 @@ padrão). Licença AGPL-3.0-or-later.
   válidas.
 - Horário local do Windows (GetLocalTime) no registro, nos backups e no
   comando TI de manutenção.
-- Notificação opcional ao terminar a limpeza (sucesso/falha), por webhook
-  HTTPS configurável (CallMeBot/Twilio/automação própria), com liga/desliga
-  e botão Testar notificação na aba Cabeça. A URL/chave fica só no arquivo
-  privado local `Documentos\Reprint Reset\notificacao.txt` (fora do GitHub,
-  no `.gitignore`, nunca no registro); sem configuração, nada é enviado e
-  nenhum erro aparece. A mensagem leva só modelo, força/grupo e resultado —
-  sem serial e sem dados de cliente.
+- Notificação opcional ao terminar a limpeza (sucesso/falha) por bot do
+  Telegram (BotFather), com campos de token (mascarado), chat ID e mensagem
+  personalizável na aba Cabeça, liga/desliga, Salvar e Testar notificação.
+  Token/chat ID ficam só no arquivo privado local
+  `Documentos\Reprint Reset\notificacao.txt` (fora do GitHub, no
+  `.gitignore`, nunca no registro nem em erros); sem configuração, nada é
+  enviado e nenhum erro aparece. A mensagem leva só modelo, força/grupo e
+  resultado — sem serial e sem dados de cliente. Webhook genérico continua
+  como alternativa no mesmo arquivo.
 
 ## Limitações conhecidas
 
@@ -133,14 +135,24 @@ abertura). Comando manual: `ReprintResetRust atualizar` (ou
 `atualizar --verificar` para só consultar). Releases são geradas pelo
 GitHub Actions ao publicar uma tag `v*`, depois de rodar os testes.
 
-## Notificação no WhatsApp (opcional)
+## Notificação no Telegram (opcional)
 
-Na aba Cabeça, clique em **Configurar notificação...**. O programa cria/abre
-`Documentos\Reprint Reset\notificacao.txt`. Nesse arquivo privado (nunca
-cole a chave no chat nem no repositório), coloque `ativado=sim`, o `metodo`
-(`GET` ou `POST`) e a `url` HTTPS do seu webhook, usando `{mensagem}` onde o
-texto deve entrar. Formato de exemplo (CallMeBot):
-`https://api.callmebot.com/whatsapp.php?phone=SEU_NUMERO&text={mensagem}&apikey=SUA_CHAVE`.
-No POST sem `corpo`, o programa envia JSON `{"text":"..."}`; com `corpo`,
-envia o modelo preenchido. Depois ligue **Notificar no WhatsApp ao terminar
-a limpeza** e use **Testar notificação**.
+1. No Telegram, fale com o **@BotFather**, envie `/newbot`, escolha nome e
+   usuário do bot e copie o **token** que ele devolver. Nunca compartilhe
+   esse token no chat nem no repositório.
+2. Abra o seu bot novo no Telegram e envie `/start` para ele.
+3. Para descobrir o **chat ID**: no navegador, abra
+   `https://api.telegram.org/bot<SEU_TOKEN>/getUpdates` (substituindo pelo
+   token, sem compartilhar essa URL) e procure `"chat":{"id":...}` na
+   resposta. Para grupo, adicione o bot ao grupo, envie uma mensagem lá e
+   repita a consulta; o ID do grupo costuma ser negativo.
+4. No Reprint Reset, aba **Cabeça de impressão**, cole o token (campo
+   mascarado) e o chat ID, ajuste a mensagem se quiser — placeholders
+   `{modelo}`, `{forca}`, `{grupo}` e `{resultado}` — ligue **Notificar no
+   Telegram ao terminar a limpeza**, clique em **Salvar notificação** e
+   depois em **Testar notificação**.
+
+A configuração fica só em `Documentos\Reprint Reset\notificacao.txt`, neste
+computador. Webhook genérico (CallMeBot/Twilio/automação própria) continua
+aceito no mesmo arquivo (`metodo`, `url`, `corpo`) e só é usado se o
+Telegram não estiver completo.

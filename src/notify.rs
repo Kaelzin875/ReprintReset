@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Notificação opcional ao terminar a limpeza (ex.: WhatsApp via webhook).
+//! Notificação opcional ao terminar a limpeza, principalmente por bot do
+//! Telegram (BotFather), com webhook genérico como alternativa.
 //!
-//! Segurança: nenhuma credencial fica no código/repositório. A URL do
-//! webhook (que pode conter token de serviços tipo CallMeBot/Twilio ou de uma
-//! automação própria) fica só no arquivo privado local
-//! `Documentos\Reprint Reset\notificacao.txt`, fora do GitHub (`.gitignore`).
-//! A URL nunca é escrita no registro. Sem configuração, nada é enviado e
-//! nenhum erro é mostrado. A mensagem padrão não leva serial nem dados de
-//! cliente: só modelo, força/grupo e resultado.
+//! Segurança: nenhuma credencial fica no código/repositório. Token do bot,
+//! chat ID e URL de webhook ficam só no arquivo privado local
+//! `Documentos\Reprint Reset\notificacao.txt`, fora do GitHub (`.gitignore`),
+//! e nunca são escritos no registro nem incluídos em erros. Sem
+//! configuração, nada é enviado e nenhum erro é mostrado. A mensagem padrão
+//! não leva serial nem dados de cliente: só modelo, força/grupo e resultado.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -23,7 +23,16 @@ pub struct NotifyConfig {
     pub url: String,
     /// Corpo opcional para POST; vazio usa JSON `{"text":"..."}`.
     pub body_template: String,
+    /// Token do bot do Telegram (BotFather). Nunca registrar/logar.
+    pub telegram_token: String,
+    /// Chat ID do Telegram (número, negativo para grupo, ou @canal).
+    pub telegram_chat_id: String,
+    /// Mensagem personalizável do Telegram; vazia usa a padrão.
+    pub telegram_message: String,
 }
+
+pub const DEFAULT_TELEGRAM_MESSAGE: &str =
+    "Reprint Reset: limpeza {resultado} na Epson {modelo} (força {forca}, {grupo}).";
 
 impl Default for NotifyConfig {
     fn default() -> Self {
@@ -32,6 +41,9 @@ impl Default for NotifyConfig {
             method: "GET".into(),
             url: String::new(),
             body_template: String::new(),
+            telegram_token: String::new(),
+            telegram_chat_id: String::new(),
+            telegram_message: String::new(),
         }
     }
 }
@@ -45,6 +57,20 @@ pub struct CleaningNotice {
 }
 
 impl CleaningNotice {
+    /// Preenche os placeholders {modelo} {forca} {grupo} {resultado}.
+    pub fn render(&self, template: &str) -> String {
+        let model = if self.model.trim().is_empty() {
+            "modelo não informado"
+        } else {
+            self.model.trim()
+        };
+        template
+            .replace("{modelo}", model)
+            .replace("{forca}", &self.strength)
+            .replace("{grupo}", &self.group)
+            .replace("{resultado}", &self.result)
+    }
+
     pub fn message(&self) -> String {
         format!(
             "Reprint Reset: limpeza {} na Epson {} (força {}, {}).",
@@ -69,13 +95,13 @@ pub fn config_path(folder: &Path) -> PathBuf {
 /// nem para o repositório.
 pub fn config_template() -> &'static str {
     "# Notificação ao terminar a limpeza (arquivo privado, fora do GitHub)\n\
-     # 1) Troque ativado para sim\n\
-     # 2) Cole a URL HTTPS do seu webhook (CallMeBot, Twilio ou automação própria)\n\
-     #    Use {mensagem} onde o texto deve entrar (será codificado para URL).\n\
-     #    Exemplo de formato: https://api.callmebot.com/whatsapp.php?phone=SEU_NUMERO&text={mensagem}&apikey=SUA_CHAVE\n\
-     # 3) metodo: GET ou POST. No POST, corpo vazio envia JSON {\"text\":\"...\"};\n\
-     #    ou defina corpo com {mensagem} (sem codificação de URL).\n\
+     # Telegram (recomendado): preencha pela aba Cabeça do programa ou aqui.\n\
+     # Nunca compartilhe o token do bot.\n\
      ativado=nao\n\
+     telegram_token=\n\
+     telegram_chat_id=\n\
+     telegram_mensagem=Reprint Reset: limpeza {resultado} na Epson {modelo} (força {forca}, {grupo}).\n\
+     # Webhook genérico (alternativa, usado só se o Telegram não estiver completo):\n\
      metodo=GET\n\
      url=\n\
      corpo=\n"
@@ -144,16 +170,125 @@ pub fn parse_config(text: &str) -> Option<NotifyConfig> {
             "metodo" | "method" => config.method = value.to_ascii_uppercase(),
             "url" => config.url = value.to_string(),
             "corpo" | "body" => config.body_template = value.to_string(),
+            "telegram_token" => config.telegram_token = value.to_string(),
+            "telegram_chat_id" | "chat_id" => config.telegram_chat_id = value.to_string(),
+            "telegram_mensagem" | "telegram_message" | "mensagem" => {
+                config.telegram_message = value.to_string()
+            }
             _ => {}
         }
     }
-    if config.url.is_empty() || !is_allowed_url(&config.url) {
+    let has_telegram_fields =
+        !config.telegram_token.is_empty() || !config.telegram_chat_id.is_empty();
+    let has_webhook = !config.url.is_empty() && is_allowed_url(&config.url);
+    if !has_telegram_fields && !has_webhook {
         return None;
+    }
+    if !has_webhook {
+        config.url.clear();
     }
     if config.method != "GET" && config.method != "POST" {
         config.method = "GET".into();
     }
     Some(config)
+}
+
+impl NotifyConfig {
+    pub fn telegram_complete(&self) -> bool {
+        valid_telegram_token(&self.telegram_token) && valid_chat_id(&self.telegram_chat_id)
+    }
+}
+
+fn valid_telegram_token(token: &str) -> bool {
+    // Formato do BotFather: <id numérico>:<segredo>. Não validar o segredo,
+    // só a forma, para não rejeitar tokens futuros.
+    let Some((id, secret)) = token.trim().split_once(':') else {
+        return false;
+    };
+    !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_digit())
+        && secret.len() >= 10
+        && secret
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn valid_chat_id(chat_id: &str) -> bool {
+    let chat_id = chat_id.trim();
+    !chat_id.is_empty()
+        && chat_id.len() <= 64
+        && chat_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@'))
+}
+
+fn single_line(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Salva a configuração do Telegram no arquivo privado local, preservando o
+/// webhook genérico já configurado. Token/chat ID nunca vão para o registro.
+pub fn save_telegram_config(
+    folder: &Path,
+    enabled: bool,
+    token: &str,
+    chat_id: &str,
+    message: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let path = config_path(folder);
+    let previous = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| parse_config(&text))
+        .unwrap_or_default();
+    let message = single_line(message);
+    let text = format!(
+        "# Notificação ao terminar a limpeza (arquivo privado, fora do GitHub)\n\
+         # Nunca compartilhe o token do bot.\n\
+         ativado={}\n\
+         telegram_token={}\n\
+         telegram_chat_id={}\n\
+         telegram_mensagem={}\n\
+         metodo={}\n\
+         url={}\n\
+         corpo={}\n",
+        if enabled { "sim" } else { "nao" },
+        single_line(token),
+        single_line(chat_id),
+        if message.is_empty() {
+            DEFAULT_TELEGRAM_MESSAGE.to_string()
+        } else {
+            message
+        },
+        previous.method,
+        previous.url,
+        previous.body_template,
+    );
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// Monta o POST para a API do Telegram. A URL contém o token: nunca logar.
+pub fn build_telegram_request(config: &NotifyConfig, notice: &CleaningNotice) -> NotifyRequest {
+    let template = if config.telegram_message.trim().is_empty() {
+        DEFAULT_TELEGRAM_MESSAGE
+    } else {
+        config.telegram_message.trim()
+    };
+    let text = notice.render(template);
+    NotifyRequest {
+        method: "POST".into(),
+        url: format!(
+            "https://api.telegram.org/bot{}/sendMessage",
+            config.telegram_token.trim()
+        ),
+        body: Some(format!(
+            "{{\"chat_id\":{},\"text\":{}}}",
+            json_string(config.telegram_chat_id.trim()),
+            json_string(&text)
+        )),
+        content_type: Some("application/json".into()),
+    }
 }
 
 fn is_allowed_url(url: &str) -> bool {
@@ -260,6 +395,12 @@ pub fn send_if_configured(folder: &Path, notice: &CleaningNotice) -> Result<bool
 }
 
 pub fn send(config: &NotifyConfig, notice: &CleaningNotice) -> Result<(), String> {
+    if config.telegram_complete() {
+        return send_request(&build_telegram_request(config, notice));
+    }
+    if config.url.is_empty() {
+        return Err("notificação do Telegram incompleta: confira token e chat ID".to_string());
+    }
     let request = build_request(config, notice);
     send_request(&request)
 }

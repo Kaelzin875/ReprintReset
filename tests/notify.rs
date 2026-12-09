@@ -74,3 +74,41 @@ fn notificacao_post_servidor_local_simulado() {
     assert!(received.contains("Content-Type: application/json"));
     assert!(received.contains("limpeza concluída na Epson L455"));
 }
+
+#[test]
+fn telegram_monta_post_e_salva_local_sem_vazar() {
+    use reprint_reset::notify::{
+        build_telegram_request, load_config, save_telegram_config, DEFAULT_TELEGRAM_MESSAGE,
+    };
+    // Token fictício só para teste de montagem; não é credencial real.
+    let token = "123456789:AAEexemploDeTokenParaTeste_1234567890";
+    let dir = std::env::temp_dir().join(format!("reprint-telegram-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    save_telegram_config(
+        &dir,
+        true,
+        token,
+        "-1001234567890",
+        "Limpeza {resultado}: {modelo} {forca} {grupo}",
+    )
+    .unwrap();
+    let config = load_config(&dir).unwrap();
+    assert!(config.enabled);
+    assert!(config.telegram_complete());
+    let request = build_telegram_request(&config, &notice());
+    assert_eq!(request.method, "POST");
+    assert!(request.url.starts_with("https://api.telegram.org/bot"));
+    assert!(request.url.ends_with("/sendMessage"));
+    let body = request.body.unwrap();
+    assert!(body.contains("\"chat_id\":\"-1001234567890\""));
+    assert!(body.contains("Limpeza concluída: L455 fraca todas as cores"));
+    assert_eq!(request.content_type.as_deref(), Some("application/json"));
+    // Mensagem padrão tem os placeholders e nenhum dado de cliente/serial.
+    for placeholder in ["{modelo}", "{forca}", "{grupo}", "{resultado}"] {
+        assert!(DEFAULT_TELEGRAM_MESSAGE.contains(placeholder));
+    }
+    // Configuração incompleta não envia e não erra.
+    save_telegram_config(&dir, true, "", "", "").unwrap();
+    assert!(!send_if_configured(&dir, &notice()).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

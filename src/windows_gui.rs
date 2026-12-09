@@ -56,6 +56,8 @@ const ES_MULTILINE: u32 = 4;
 const ES_AUTOVSCROLL: u32 = 0x40;
 const ES_READONLY: u32 = 0x800;
 const ES_NUMBER: u32 = 0x2000;
+const ES_PASSWORD: u32 = 0x0020;
+const ES_AUTOHSCROLL: u32 = 0x0080;
 const CBS_DROPDOWN: u32 = 2;
 const CBS_DROPDOWNLIST: u32 = 3;
 const CBS_AUTOHSCROLL: u32 = 0x40;
@@ -149,7 +151,7 @@ const ID_OS_HISTORY: i32 = 406;
 const ID_OS_LIST: i32 = 407;
 const ID_NOTIFY_TOGGLE: i32 = 311;
 const ID_NOTIFY_TEST: i32 = 312;
-const ID_NOTIFY_CONFIG: i32 = 313;
+const ID_NOTIFY_SAVE: i32 = 313;
 
 #[repr(C)]
 struct WndClassW {
@@ -448,7 +450,10 @@ struct Controls {
     auto_status: Hwnd,
     notify_toggle: Hwnd,
     notify_test: Hwnd,
-    notify_config: Hwnd,
+    notify_save: Hwnd,
+    notify_token: Hwnd,
+    notify_chat_id: Hwnd,
+    notify_message: Hwnd,
     os_open: Hwnd,
     os_customer_label: Hwnd,
     os_customer: Hwnd,
@@ -1144,13 +1149,13 @@ impl App {
             34,
             ID_CLEAN,
         );
-        self.c.strength_info = mk("STATIC", "", SS_LEFT, 24, 420, 928, 36, 0);
+        self.c.strength_info = mk("STATIC", "", SS_LEFT, 24, 418, 928, 32, 0);
         let lbl_auto = mk(
             "STATIC",
             "Limpezas automáticas:",
             SS_LEFT,
             24,
-            470,
+            458,
             170,
             22,
             0,
@@ -1160,7 +1165,7 @@ impl App {
             "3",
             ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP,
             198,
-            466,
+            454,
             52,
             26,
             ID_COUNT,
@@ -1170,7 +1175,7 @@ impl App {
             "vezes, com intervalo entre",
             SS_LEFT,
             258,
-            470,
+            458,
             190,
             22,
             0,
@@ -1180,29 +1185,29 @@ impl App {
             "90",
             ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP,
             452,
-            466,
+            454,
             58,
             26,
             ID_MIN,
         );
-        let lbl_and = mk("STATIC", "e", SS_LEFT, 518, 470, 18, 22, 0);
+        let lbl_and = mk("STATIC", "e", SS_LEFT, 518, 458, 18, 22, 0);
         self.c.max = mk(
             "EDIT",
             "120",
             ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP,
             542,
-            466,
+            454,
             58,
             26,
             ID_MAX,
         );
-        let lbl_secs = mk("STATIC", "segundos", SS_LEFT, 608, 470, 80, 22, 0);
+        let lbl_secs = mk("STATIC", "segundos", SS_LEFT, 608, 458, 80, 22, 0);
         self.c.nozzle_after = mk(
             "BUTTON",
             "imprimir teste de bicos no final",
             BS_AUTOCHECKBOX | WS_TABSTOP,
             24,
-            504,
+            490,
             320,
             26,
             ID_NOZZLE_AFTER,
@@ -1213,7 +1218,7 @@ impl App {
             "Iniciar limpezas automáticas",
             BS_PUSHBUTTON | WS_TABSTOP,
             24,
-            540,
+            522,
             280,
             34,
             ID_AUTO,
@@ -1223,48 +1228,94 @@ impl App {
             "Parar",
             BS_PUSHBUTTON | WS_TABSTOP,
             316,
-            540,
+            522,
             110,
             34,
             ID_STOP,
         );
-        self.c.auto_status = mk("STATIC", "", SS_LEFT, 24, 586, 928, 36, 0);
+        self.c.auto_status = mk("STATIC", "", SS_LEFT, 24, 560, 928, 30, 0);
         self.c.notify_toggle = mk(
             "BUTTON",
-            "Notificar no WhatsApp ao terminar a limpeza",
+            "Notificar no Telegram ao terminar a limpeza",
             BS_AUTOCHECKBOX | WS_TABSTOP,
             24,
-            630,
-            360,
+            594,
+            380,
             28,
             ID_NOTIFY_TOGGLE,
         );
-        set_checked(
-            self.c.notify_toggle,
-            crate::notify::load_config(&data_folder())
-                .map(|c| c.enabled)
-                .unwrap_or(false),
+        self.c.notify_save = mk(
+            "BUTTON",
+            "Salvar notificação",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            412,
+            592,
+            170,
+            32,
+            ID_NOTIFY_SAVE,
         );
         self.c.notify_test = mk(
             "BUTTON",
             "Testar notificação",
             BS_PUSHBUTTON | WS_TABSTOP,
-            392,
-            628,
+            590,
+            592,
             170,
             32,
             ID_NOTIFY_TEST,
         );
-        self.c.notify_config = mk(
-            "BUTTON",
-            "Configurar notificação...",
-            BS_PUSHBUTTON | WS_TABSTOP,
-            570,
-            628,
-            210,
-            32,
-            ID_NOTIFY_CONFIG,
+        let lbl_token = mk("STATIC", "Token do bot:", SS_LEFT, 24, 634, 104, 22, 0);
+        self.c.notify_token = mk(
+            "EDIT",
+            "",
+            ES_LEFT | ES_PASSWORD | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
+            132,
+            630,
+            330,
+            26,
+            0,
         );
+        let lbl_chat = mk("STATIC", "Chat ID:", SS_LEFT, 474, 634, 62, 22, 0);
+        self.c.notify_chat_id = mk(
+            "EDIT",
+            "",
+            ES_LEFT | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
+            540,
+            630,
+            220,
+            26,
+            0,
+        );
+        let lbl_message = mk("STATIC", "Mensagem:", SS_LEFT, 24, 666, 104, 22, 0);
+        self.c.notify_message = mk(
+            "EDIT",
+            "",
+            ES_LEFT | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
+            132,
+            662,
+            820,
+            26,
+            0,
+        );
+        // Preenche com a configuração local já salva (token mascarado).
+        if let Some(config) = crate::notify::load_config(&data_folder()) {
+            set_checked(self.c.notify_toggle, config.enabled);
+            set_text(self.c.notify_token, &config.telegram_token);
+            set_text(self.c.notify_chat_id, &config.telegram_chat_id);
+            set_text(
+                self.c.notify_message,
+                if config.telegram_message.trim().is_empty() {
+                    crate::notify::DEFAULT_TELEGRAM_MESSAGE
+                } else {
+                    &config.telegram_message
+                },
+            );
+        } else {
+            set_text(
+                self.c.notify_message,
+                crate::notify::DEFAULT_TELEGRAM_MESSAGE,
+            );
+        }
         self.c.head_group = vec![
             self.c.nozzle,
             lbl_strength,
@@ -1285,8 +1336,14 @@ impl App {
             self.c.stop,
             self.c.auto_status,
             self.c.notify_toggle,
+            self.c.notify_save,
             self.c.notify_test,
-            self.c.notify_config,
+            lbl_token,
+            self.c.notify_token,
+            lbl_chat,
+            self.c.notify_chat_id,
+            lbl_message,
+            self.c.notify_message,
         ];
 
         // Aba OS (ordens de serviço) — banco local privado, sem nuvem.
@@ -1733,8 +1790,11 @@ impl App {
         enable(self.c.nozzle_after, !busy);
         enable(self.c.os_open, !busy);
         enable(self.c.notify_toggle, !busy);
+        enable(self.c.notify_save, !busy);
         enable(self.c.notify_test, !busy);
-        enable(self.c.notify_config, !busy);
+        enable(self.c.notify_token, !busy);
+        enable(self.c.notify_chat_id, !busy);
+        enable(self.c.notify_message, !busy);
         for hwnd in [
             self.c.os_customer,
             self.c.os_phone,
@@ -2773,6 +2833,20 @@ impl App {
         }
     }
 
+    /// Salva token/chat ID/mensagem dos campos no arquivo privado local.
+    /// Nunca registra os valores no log.
+    fn save_notify_from_fields(&mut self) -> Result<(), String> {
+        crate::notify::save_telegram_config(
+            &data_folder(),
+            checked(self.c.notify_toggle),
+            &get_text(self.c.notify_token),
+            &get_text(self.c.notify_chat_id),
+            &get_text(self.c.notify_message),
+        )
+        .map(|_| ())
+        .map_err(|e| format!("não consegui salvar a notificação: {e}"))
+    }
+
     fn command(&mut self, id: i32, notify: u32) {
         match id {
             ID_USB | ID_NET => self.refresh(),
@@ -2865,46 +2939,36 @@ impl App {
             ID_OS_LIST => self.os_list_all(),
             ID_NOTIFY_TOGGLE => {
                 let enabled = checked(self.c.notify_toggle);
-                match crate::notify::set_enabled(&data_folder(), enabled) {
-                    Ok(_) => self.log(if enabled {
-                        "Notificação ao terminar a limpeza: ligada (configuração local)."
+                match self.save_notify_from_fields() {
+                    Ok(()) => self.log(if enabled {
+                        "Notificação no Telegram ao terminar a limpeza: ligada (configuração local)."
                     } else {
-                        "Notificação ao terminar a limpeza: desligada."
+                        "Notificação no Telegram ao terminar a limpeza: desligada."
                     }),
                     Err(e) => {
-                        msgbox(
-                            self.hwnd,
-                            &e.to_string(),
-                            "Notificação",
-                            MB_OK | MB_ICONERROR,
-                        );
+                        msgbox(self.hwnd, &e, "Notificação", MB_OK | MB_ICONERROR);
                     }
                 }
             }
-            ID_NOTIFY_CONFIG => match crate::notify::ensure_config_template(&data_folder()) {
-                Ok(path) => {
-                    self.log("Arquivo privado de notificação aberto para configuração.");
-                    unsafe {
-                        ShellExecuteW(
-                            self.hwnd,
-                            wide("open").as_ptr(),
-                            wide(&path.to_string_lossy()).as_ptr(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            SW_SHOW,
-                        );
-                    }
-                }
-                Err(e) => {
+            ID_NOTIFY_SAVE => match self.save_notify_from_fields() {
+                Ok(()) => {
+                    self.log("Configuração de notificação salva localmente.");
                     msgbox(
                         self.hwnd,
-                        &e.to_string(),
+                        "Notificação salva neste computador. Use 'Testar notificação' para conferir.",
                         "Notificação",
-                        MB_OK | MB_ICONERROR,
+                        MB_OK | MB_ICONINFORMATION,
                     );
+                }
+                Err(e) => {
+                    msgbox(self.hwnd, &e, "Notificação", MB_OK | MB_ICONERROR);
                 }
             },
             ID_NOTIFY_TEST => {
+                if let Err(e) = self.save_notify_from_fields() {
+                    msgbox(self.hwnd, &e, "Notificação", MB_OK | MB_ICONERROR);
+                    return;
+                }
                 let model = self
                     .selected_device()
                     .map(|d| d.model_name())
@@ -2921,7 +2985,7 @@ impl App {
                     let (text, ok) = match crate::notify::send_if_configured(&data_folder(), &notice) {
                         Ok(true) => ("Notificação de teste enviada.".to_string(), true),
                         Ok(false) => (
-                            "Notificação não configurada ou desligada. Clique em 'Configurar notificação...', cole a URL do webhook no arquivo privado e ligue a opção.".to_string(),
+                            "Notificação desligada ou incompleta. Ligue a opção, confira o token do bot e o chat ID e salve.".to_string(),
                             false,
                         ),
                         Err(e) => (e, false),
