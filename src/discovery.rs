@@ -408,7 +408,7 @@ pub fn serial_from_usb_instance(path: &str) -> Option<String> {
                 if candidate.contains('&') || candidate.starts_with('{') {
                     return None;
                 }
-                return sanitize_serial(candidate);
+                return decode_usb_serial_candidate(candidate);
             }
         }
     }
@@ -436,4 +436,66 @@ pub fn redact_serial(id: &str) -> String {
         }
     }
     out.join(";")
+}
+
+/// Decodifica um candidato a serial USB. Algumas impressoras expõem o
+/// iSerialNumber como ASCII codificado em hexadecimal no instance ID
+/// (ex.: `58313233343536373839` = `X123456789`). Só decodifica quando a
+/// sequência é longa, par, toda hexadecimal e o resultado parece um serial
+/// alfanumérico com letras e dígitos; caso contrário mantém o candidato.
+pub fn decode_usb_serial_candidate(raw: &str) -> Option<String> {
+    let candidate = sanitize_serial(raw)?;
+    if candidate.len() >= 12
+        && candidate.len() % 2 == 0
+        && candidate.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        let bytes: Option<Vec<u8>> = candidate
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let text = std::str::from_utf8(pair).ok()?;
+                u8::from_str_radix(text, 16).ok()
+            })
+            .collect();
+        if let Some(bytes) = bytes {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                if decoded.len() >= 6
+                    && decoded.chars().all(|c| c.is_ascii_alphanumeric())
+                    && decoded.chars().any(|c| c.is_ascii_alphabetic())
+                    && decoded.chars().any(|c| c.is_ascii_digit())
+                {
+                    if let Some(serial) = sanitize_serial(&decoded) {
+                        return Some(serial);
+                    }
+                }
+            }
+        }
+    }
+    Some(candidate)
+}
+
+/// Serial do instance ID de um devnode USB (normalmente o dispositivo pai,
+/// ex.: `USB\VID_04B8&PID_1148\X123456789`). O último segmento é o
+/// iSerialNumber quando o aparelho o informa. Instância gerada pelo Windows
+/// (com `&`, ex.: `6&2f3a...&0&1` ou interface composta `...&MI_00\7&...`)
+/// não é serial e é rejeitada.
+pub fn serial_from_parent_instance(instance_id: &str) -> Option<String> {
+    let candidate = instance_id
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '#'])
+        .next()?
+        .trim();
+    if candidate.is_empty() || candidate.contains('&') || candidate.starts_with('{') {
+        return None;
+    }
+    // Evita confundir o próprio trecho VID/PID com serial quando o ID vem
+    // truncado sem o segmento de instância.
+    let lower = candidate.to_ascii_lowercase();
+    if lower.contains("vid_") || lower.contains("pid_") || lower.contains("mi_") {
+        return None;
+    }
+    decode_usb_serial_candidate(candidate)
 }

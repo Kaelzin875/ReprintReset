@@ -5,6 +5,7 @@
 #![cfg(windows)]
 
 use crate::d4::{D4CtrlChannel, RawDevice};
+use crate::discovery::serial_from_parent_instance;
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -51,6 +52,14 @@ struct SpDeviceInterfaceData {
 }
 
 #[repr(C)]
+struct SpDevInfoData {
+    cb_size: u32,
+    class_guid: Guid,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+#[repr(C)]
 struct Overlapped {
     internal: usize,
     internal_high: usize,
@@ -83,6 +92,13 @@ extern "system" {
         dev_info: *mut std::ffi::c_void,
     ) -> i32;
     fn SetupDiDestroyDeviceInfoList(set: Handle) -> i32;
+}
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Get_Parent(parent: *mut u32, dev_inst: u32, flags: u32) -> u32;
+    fn CM_Get_Device_ID_Size(size: *mut u32, dev_inst: u32, flags: u32) -> u32;
+    fn CM_Get_Device_IDW(dev_inst: u32, buffer: *mut u16, buffer_len: u32, flags: u32) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -146,6 +162,8 @@ fn wide(s: &str) -> Vec<u16> {
 pub struct UsbInfo {
     pub device_path: String,
     pub id1284: Option<String>,
+    /// Serial lido do devnode pai/ancestral USB (iSerialNumber), quando houver.
+    pub serial: Option<String>,
 }
 
 pub struct UsbPrintDevice {
@@ -183,6 +201,12 @@ impl UsbPrintDevice {
                 {
                     break;
                 }
+                let mut dev_info = SpDevInfoData {
+                    cb_size: std::mem::size_of::<SpDevInfoData>() as u32,
+                    class_guid: USBPRINT_GUID,
+                    dev_inst: 0,
+                    reserved: 0,
+                };
                 let mut need: u32 = 0;
                 SetupDiGetDeviceInterfaceDetailW(
                     set,
@@ -190,7 +214,7 @@ impl UsbPrintDevice {
                     std::ptr::null_mut(),
                     0,
                     &mut need,
-                    std::ptr::null_mut(),
+                    &mut dev_info as *mut SpDevInfoData as *mut std::ffi::c_void,
                 );
                 if need == 0 {
                     continue;
@@ -208,16 +232,18 @@ impl UsbPrintDevice {
                     buf.as_mut_ptr(),
                     need,
                     std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    &mut dev_info as *mut SpDevInfoData as *mut std::ffi::c_void,
                 ) == 0
                 {
                     continue;
                 }
                 let path = read_utf16z(&buf[4..]);
+                let serial = serial_from_ancestors(dev_info.dev_inst);
                 let id = Self::open(&path).ok().and_then(|mut dev| dev.get_1284_id());
                 list.push(UsbInfo {
                     device_path: path,
                     id1284: id,
+                    serial,
                 });
             }
             SetupDiDestroyDeviceInfoList(set);
@@ -332,6 +358,43 @@ impl UsbPrintDevice {
             CloseHandle(event);
             result
         }
+    }
+}
+
+/// Sobe do devnode da interface usbprint para os ancestrais USB. Em aparelho
+/// composto, o pai imediato pode ser a interface (MI_00, instância gerada) e
+/// o serial fica no dispositivo USB acima dela; por isso tenta alguns níveis
+/// e rejeita instâncias geradas pelo Windows.
+fn serial_from_ancestors(dev_inst: u32) -> Option<String> {
+    let mut current = dev_inst;
+    for _ in 0..6 {
+        let mut parent: u32 = 0;
+        if unsafe { CM_Get_Parent(&mut parent, current, 0) } != 0 || parent == 0 {
+            return None;
+        }
+        if let Some(instance_id) = device_instance_id(parent) {
+            if let Some(serial) = serial_from_parent_instance(&instance_id) {
+                return Some(serial);
+            }
+        }
+        current = parent;
+    }
+    None
+}
+
+fn device_instance_id(dev_inst: u32) -> Option<String> {
+    unsafe {
+        let mut size: u32 = 0;
+        if CM_Get_Device_ID_Size(&mut size, dev_inst, 0) != 0 || size == 0 {
+            return None;
+        }
+        // O tamanho retornado não inclui o NUL final.
+        let mut buf = vec![0u16; size as usize + 1];
+        if CM_Get_Device_IDW(dev_inst, buf.as_mut_ptr(), buf.len() as u32, 0) != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
     }
 }
 

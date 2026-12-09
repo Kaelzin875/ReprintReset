@@ -233,11 +233,16 @@ fn usb_list() -> Result<(), String> {
         println!("Nenhuma impressora USB encontrada.");
     }
     for info in list {
-        let dev = DeviceEntry::usb(info.device_path.clone(), info.id1284.clone());
+        let mut dev = DeviceEntry::usb(info.device_path.clone(), info.id1284.clone());
+        dev.serial = info.serial.clone();
         let serial = dev.serial();
         let mut path = info.device_path.clone();
         if let Some(serial) = &serial {
             path = path.replace(serial.as_str(), "[oculto]");
+            // Serial codificado em hex no caminho também não vai para a tela/log.
+            let hex: String = serial.bytes().map(|b| format!("{b:02X}")).collect();
+            path = path.replace(&hex, "[oculto]");
+            path = path.replace(&hex.to_ascii_lowercase(), "[oculto]");
         }
         println!(
             "{}\n  Nº de série: {}\n  {}",

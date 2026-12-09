@@ -21,7 +21,7 @@ padrão). Licença AGPL-3.0-or-later.
   se o fim de uma power não for confirmado, a sequência para.
 - Interface gráfica nativa do Windows (Win32 via FFI, sem dependências):
   abrir o exe sem argumentos mostra a janela guiada em português (painel de
-  estado/próximo passo, abas Almofadas/Cabeça/Registro, busca USB/rede, IP
+  estado/próximo passo, abas Almofadas/Cabeça/OS/Registro, busca USB/rede, IP
   manual, modelo, contadores com Situação, dump, restaurar backup, guia de
   níveis de tinta, limpezas com força/grupo/automáticas/parar, registro salvo
   e botão de atualização). Operações longas rodam em thread separada. A janela
@@ -31,11 +31,31 @@ padrão). Licença AGPL-3.0-or-later.
   DAFWSDProvider, somente leitura), mais descoberta SNMP por broadcast global
   e pelo broadcast dirigido de cada sub-rede local, sem repetir IP.
 - Número de série exibido na tela quando disponível: campo SERN/SN da string
-  IEEE 1284, instância USB ou Printer-MIB `prtGeneralSerialNumber` via SNMP.
-  O serial não é gravado no registro nem nos backups por padrão (a string
-  IEEE 1284 é salva com o serial oculto) e ainda não há banco de clientes.
+  IEEE 1284, instância USB, devnode pai/ancestral USB via SetupAPI/CfgMgr32
+  (iSerialNumber, inclusive codificado em hex ASCII) ou Printer-MIB
+  `prtGeneralSerialNumber` via SNMP. O serial não é gravado no registro nem
+  nos backups por padrão (a string IEEE 1284 é salva com o serial oculto).
+- OS (ordens de serviço) em banco local privado
+  (`Documentos\Reprint Reset\ordens_servico.jsonl`, JSONL append-only, sem
+  nuvem): cliente com nome bem visível e data automática, cliente 1—N
+  dispositivos (impressora pelo serial; computador/outro por código gerado
+  `DEV-000001` com contador persistente que nunca repete, associado ao
+  cliente e à descrição), OS ligada a cliente+dispositivo com defeito,
+  serviço, valor, status e observações. Ao selecionar a impressora, o botão
+  Cadastrar cliente/OS preenche serial/modelo e, se o serial já for
+  conhecido, mostra cliente, histórico e estatísticas de retorno (OS
+  anteriores do cliente e do dispositivo). Busca por serial, código,
+  nome/telefone. Linhas corrompidas/truncadas são ignoradas sem perder as OS
+  válidas.
 - Horário local do Windows (GetLocalTime) no registro, nos backups e no
   comando TI de manutenção.
+- Notificação opcional ao terminar a limpeza (sucesso/falha), por webhook
+  HTTPS configurável (CallMeBot/Twilio/automação própria), com liga/desliga
+  e botão Testar notificação na aba Cabeça. A URL/chave fica só no arquivo
+  privado local `Documentos\Reprint Reset\notificacao.txt` (fora do GitHub,
+  no `.gitignore`, nunca no registro); sem configuração, nada é enviado e
+  nenhum erro aparece. A mensagem leva só modelo, força/grupo e resultado —
+  sem serial e sem dados de cliente.
 
 ## Limitações conhecidas
 
@@ -44,10 +64,10 @@ padrão). Licença AGPL-3.0-or-later.
   o IP manual. Impressora instalada só com nome de rede depende de resolução
   DNS/mDNS do Windows para virar IP.
 - Nem todo modelo informa o número de série por IEEE 1284/USB/SNMP; quando
-  não informa, a tela mostra "não informado".
-- A janela ainda não foi validada visualmente num Windows real nem em
-  impressora de bancada nesta etapa: a verificação é compilação cruzada,
-  clippy e testes com impressora/registro/SNMP simulados.
+  não informa, a tela mostra "não informado". A leitura pelo devnode pai USB
+  ainda precisa de validação na L355/L455 reais.
+- O banco de OS é local e de um único computador (sem sincronização/nuvem);
+  faça backup da pasta `Documentos\Reprint Reset` para não perder o histórico.
 
 ## Uso
 
@@ -68,14 +88,16 @@ ReprintResetRust limpar --forca fraca --grupo coloridas --vezes 1 --usb --confir
 ReprintResetRust limpar --forca media --ip 192.168.0.50 --confirmo --conferi-tanques-e-almofada
 ```
 
-Backups e dumps vão para `Documentos\Reprint Reset` (ou `$REPRINT_DATA_DIR`).
+Backups, dumps e o banco local de OS vão para `Documentos\Reprint Reset`
+(ou `$REPRINT_DATA_DIR`).
 
 ## Testes
 
 ```text
 cargo test            # impressora simulada D4/EEPROM, bytes, status, SNMP,
                       # rede local, GUI/sequências, descoberta (registro
-                      # TCP/IP/WSD, sub-rede, serial), trava e fuzz
+                      # TCP/IP/WSD, sub-rede, serial), OS/banco local
+                      # (código gerado, busca, retorno, corrupção), trava e fuzz
 cargo clippy --all-targets -- -D warnings
 cargo check --target x86_64-pc-windows-gnu --all-targets
 ```
@@ -98,8 +120,8 @@ Bugs achados e corrigidos durante o port:
 Este repositório é público e contém somente código e releases do programa.
 Nunca publicar dados de clientes, números de série, logs, dumps de EEPROM,
 backups de contadores, bancos de dados da assistência, senhas ou tokens.
-O futuro banco de clientes/impressoras por número de série deve ficar fora
-deste repositório, em armazenamento privado.
+O banco de clientes/dispositivos/OS fica fora deste repositório, somente
+na pasta privada do usuário (`ordens_servico.jsonl` está no `.gitignore`).
 
 ## Atualização automática
 
@@ -110,3 +132,15 @@ só então troca o executável (o antigo vira `.old` e é apagado na próxima
 abertura). Comando manual: `ReprintResetRust atualizar` (ou
 `atualizar --verificar` para só consultar). Releases são geradas pelo
 GitHub Actions ao publicar uma tag `v*`, depois de rodar os testes.
+
+## Notificação no WhatsApp (opcional)
+
+Na aba Cabeça, clique em **Configurar notificação...**. O programa cria/abre
+`Documentos\Reprint Reset\notificacao.txt`. Nesse arquivo privado (nunca
+cole a chave no chat nem no repositório), coloque `ativado=sim`, o `metodo`
+(`GET` ou `POST`) e a `url` HTTPS do seu webhook, usando `{mensagem}` onde o
+texto deve entrar. Formato de exemplo (CallMeBot):
+`https://api.callmebot.com/whatsapp.php?phone=SEU_NUMERO&text={mensagem}&apikey=SUA_CHAVE`.
+No POST sem `corpo`, o programa envia JSON `{"text":"..."}`; com `corpo`,
+envia o modelo preenchido. Depois ligue **Notificar no WhatsApp ao terminar
+a limpeza** e use **Testar notificação**.

@@ -19,6 +19,9 @@ use crate::gui_state::{
 };
 use crate::maintenance::{parse_status, CleaningGroup, CleaningStrength, PrinterState};
 use crate::modeldb::{self, CounterCell};
+use crate::os_store::{
+    self, Customer, DeviceKind, NewDevice, NewServiceOrder, OrderStatus, Printer,
+};
 use crate::service::{self, ConnKind, DeviceEntry, OperationResult};
 use crate::snmp::{self, SnmpCtrlChannel};
 use crate::update::{self, Release};
@@ -137,6 +140,16 @@ const ID_MAX: i32 = 307;
 const ID_NOZZLE_AFTER: i32 = 308;
 const ID_AUTO: i32 = 309;
 const ID_STOP: i32 = 310;
+const ID_OS_OPEN: i32 = 401;
+const ID_OS_SAVE: i32 = 402;
+const ID_OS_REGISTER: i32 = 403;
+const ID_OS_CLEAR: i32 = 404;
+const ID_OS_SEARCH: i32 = 405;
+const ID_OS_HISTORY: i32 = 406;
+const ID_OS_LIST: i32 = 407;
+const ID_NOTIFY_TOGGLE: i32 = 311;
+const ID_NOTIFY_TEST: i32 = 312;
+const ID_NOTIFY_CONFIG: i32 = 313;
 
 #[repr(C)]
 struct WndClassW {
@@ -433,9 +446,36 @@ struct Controls {
     auto: Hwnd,
     stop: Hwnd,
     auto_status: Hwnd,
+    notify_toggle: Hwnd,
+    notify_test: Hwnd,
+    notify_config: Hwnd,
+    os_open: Hwnd,
+    os_customer_label: Hwnd,
+    os_customer: Hwnd,
+    os_phone: Hwnd,
+    os_kind: Hwnd,
+    os_code: Hwnd,
+    os_serial: Hwnd,
+    os_description: Hwnd,
+    os_defect: Hwnd,
+    os_service: Hwnd,
+    os_value: Hwnd,
+    os_status: Hwnd,
+    os_notes: Hwnd,
+    os_save: Hwnd,
+    os_register: Hwnd,
+    os_clear: Hwnd,
+    os_date: Hwnd,
+    os_stats: Hwnd,
+    os_search_text: Hwnd,
+    os_search: Hwnd,
+    os_results: Hwnd,
+    os_history: Hwnd,
+    os_list: Hwnd,
     log: Hwnd,
     pads_group: Vec<Hwnd>,
     head_group: Vec<Hwnd>,
+    os_group: Vec<Hwnd>,
     all: Vec<Hwnd>,
 }
 
@@ -833,7 +873,17 @@ impl App {
             30,
             ID_USE_IP,
         );
-        self.c.detected = mk("STATIC", "Detectado: —", SS_LEFT, 400, 218, 552, 22, 0);
+        self.c.detected = mk("STATIC", "Detectado: —", SS_LEFT, 400, 218, 390, 22, 0);
+        self.c.os_open = mk(
+            "BUTTON",
+            "Cadastrar cliente/OS",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            802,
+            212,
+            150,
+            30,
+            ID_OS_OPEN,
+        );
         mk("STATIC", "Modelo usado:", SS_LEFT, 28, 252, 110, 22, 0);
         self.c.model = mk(
             "COMBOBOX",
@@ -884,6 +934,7 @@ impl App {
         for (i, label) in [
             "Almofadas (reset do contador)",
             "Cabeça de impressão",
+            "OS (ordens de serviço)",
             "Registro (detalhes)",
         ]
         .iter()
@@ -1177,7 +1228,43 @@ impl App {
             34,
             ID_STOP,
         );
-        self.c.auto_status = mk("STATIC", "", SS_LEFT, 24, 586, 928, 44, 0);
+        self.c.auto_status = mk("STATIC", "", SS_LEFT, 24, 586, 928, 36, 0);
+        self.c.notify_toggle = mk(
+            "BUTTON",
+            "Notificar no WhatsApp ao terminar a limpeza",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            24,
+            630,
+            360,
+            28,
+            ID_NOTIFY_TOGGLE,
+        );
+        set_checked(
+            self.c.notify_toggle,
+            crate::notify::load_config(&data_folder())
+                .map(|c| c.enabled)
+                .unwrap_or(false),
+        );
+        self.c.notify_test = mk(
+            "BUTTON",
+            "Testar notificação",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            392,
+            628,
+            170,
+            32,
+            ID_NOTIFY_TEST,
+        );
+        self.c.notify_config = mk(
+            "BUTTON",
+            "Configurar notificação...",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            570,
+            628,
+            210,
+            32,
+            ID_NOTIFY_CONFIG,
+        );
         self.c.head_group = vec![
             self.c.nozzle,
             lbl_strength,
@@ -1197,6 +1284,254 @@ impl App {
             self.c.auto,
             self.c.stop,
             self.c.auto_status,
+            self.c.notify_toggle,
+            self.c.notify_test,
+            self.c.notify_config,
+        ];
+
+        // Aba OS (ordens de serviço) — banco local privado, sem nuvem.
+        self.c.os_customer_label = mk("STATIC", "Nome do cliente:", SS_LEFT, 24, 336, 118, 22, 0);
+        self.c.os_customer = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            332,
+            308,
+            28,
+            0,
+        );
+        let lbl_os_phone = mk("STATIC", "Telefone:", SS_LEFT, 24, 368, 118, 22, 0);
+        self.c.os_phone = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            364,
+            308,
+            26,
+            0,
+        );
+        let lbl_os_kind = mk("STATIC", "Dispositivo:", SS_LEFT, 24, 400, 118, 22, 0);
+        self.c.os_kind = mk(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+            146,
+            396,
+            140,
+            120,
+            0,
+        );
+        for label in ["Impressora", "Computador", "Outro"] {
+            combo_add(self.c.os_kind, label);
+        }
+        combo_set_sel(self.c.os_kind, 0);
+        self.c.os_code = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            292,
+            396,
+            162,
+            26,
+            0,
+        );
+        let lbl_os_serial = mk("STATIC", "Nº de série:", SS_LEFT, 24, 432, 118, 22, 0);
+        self.c.os_serial = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            428,
+            308,
+            26,
+            0,
+        );
+        let lbl_os_desc = mk("STATIC", "Modelo/descrição:", SS_LEFT, 24, 464, 118, 22, 0);
+        self.c.os_description = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            460,
+            308,
+            26,
+            0,
+        );
+        let lbl_os_defect = mk("STATIC", "Defeito relatado:", SS_LEFT, 24, 496, 118, 22, 0);
+        self.c.os_defect = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            492,
+            308,
+            26,
+            0,
+        );
+        let lbl_os_service = mk("STATIC", "Serviço feito:", SS_LEFT, 24, 528, 118, 22, 0);
+        self.c.os_service = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            524,
+            308,
+            26,
+            0,
+        );
+        let lbl_os_value = mk("STATIC", "Valor / status:", SS_LEFT, 24, 560, 118, 22, 0);
+        self.c.os_value = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            556,
+            120,
+            26,
+            0,
+        );
+        self.c.os_status = mk(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+            272,
+            556,
+            182,
+            120,
+            0,
+        );
+        for label in ["Aberta", "Concluída", "Entregue"] {
+            combo_add(self.c.os_status, label);
+        }
+        combo_set_sel(self.c.os_status, 0);
+        let lbl_os_notes = mk("STATIC", "Observações:", SS_LEFT, 24, 592, 118, 22, 0);
+        self.c.os_notes = mk(
+            "EDIT",
+            "",
+            ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
+            146,
+            588,
+            308,
+            36,
+            0,
+        );
+        self.c.os_save = mk(
+            "BUTTON",
+            "Salvar OS",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            24,
+            632,
+            140,
+            32,
+            ID_OS_SAVE,
+        );
+        self.c.os_register = mk(
+            "BUTTON",
+            "Cadastrar cliente/dispositivo",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            170,
+            632,
+            190,
+            32,
+            ID_OS_REGISTER,
+        );
+        self.c.os_clear = mk(
+            "BUTTON",
+            "Limpar",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            366,
+            632,
+            88,
+            32,
+            ID_OS_CLEAR,
+        );
+        self.c.os_date = mk("STATIC", "", SS_LEFT, 478, 332, 474, 22, 0);
+        self.c.os_stats = mk("STATIC", "", SS_LEFT, 478, 356, 474, 36, 0);
+        let lbl_os_search = mk("STATIC", "Buscar:", SS_LEFT, 478, 400, 60, 22, 0);
+        self.c.os_search_text = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            540,
+            396,
+            282,
+            26,
+            0,
+        );
+        self.c.os_search = mk(
+            "BUTTON",
+            "Buscar",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            828,
+            394,
+            124,
+            30,
+            ID_OS_SEARCH,
+        );
+        self.c.os_results = mk(
+            "EDIT",
+            "",
+            ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_BORDER,
+            478,
+            430,
+            474,
+            196,
+            0,
+        );
+        self.c.os_history = mk(
+            "BUTTON",
+            "Histórico do dispositivo",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            478,
+            632,
+            220,
+            32,
+            ID_OS_HISTORY,
+        );
+        self.c.os_list = mk(
+            "BUTTON",
+            "Listar todas",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            704,
+            632,
+            150,
+            32,
+            ID_OS_LIST,
+        );
+        self.c.os_group = vec![
+            self.c.os_customer_label,
+            self.c.os_customer,
+            lbl_os_phone,
+            self.c.os_phone,
+            lbl_os_kind,
+            self.c.os_kind,
+            self.c.os_code,
+            lbl_os_serial,
+            self.c.os_serial,
+            lbl_os_desc,
+            self.c.os_description,
+            lbl_os_defect,
+            self.c.os_defect,
+            lbl_os_service,
+            self.c.os_service,
+            lbl_os_value,
+            self.c.os_value,
+            self.c.os_status,
+            lbl_os_notes,
+            self.c.os_notes,
+            self.c.os_save,
+            self.c.os_register,
+            self.c.os_clear,
+            self.c.os_date,
+            self.c.os_stats,
+            lbl_os_search,
+            self.c.os_search_text,
+            self.c.os_search,
+            self.c.os_results,
+            self.c.os_history,
+            self.c.os_list,
         ];
 
         // Aba Registro
@@ -1228,6 +1563,18 @@ impl App {
         for hwnd in [self.c.tabs, self.c.counters, self.c.progress] {
             unsafe { SetWindowTheme(hwnd, wide("Explorer").as_ptr(), std::ptr::null()) };
         }
+        let customer_font = font(-17, 700, "Segoe UI");
+        unsafe {
+            SendMessageW(
+                self.c.os_customer_label,
+                WM_SETFONT,
+                customer_font as Wparam,
+                1,
+            );
+            SendMessageW(self.c.os_customer, WM_SETFONT, customer_font as Wparam, 1);
+        }
+        self.refresh_os_panel();
+        self.os_list_all();
         self.show_tab(0);
     }
 
@@ -1238,7 +1585,10 @@ impl App {
         for hwnd in &self.c.head_group {
             show(*hwnd, index == 1);
         }
-        show(self.c.log, index == 2);
+        for hwnd in &self.c.os_group {
+            show(*hwnd, index == 2);
+        }
+        show(self.c.log, index == 3);
     }
 
     /// Redimensiona proporcionalmente a partir do tamanho original
@@ -1381,6 +1731,32 @@ impl App {
         enable(self.c.min, !busy);
         enable(self.c.max, !busy);
         enable(self.c.nozzle_after, !busy);
+        enable(self.c.os_open, !busy);
+        enable(self.c.notify_toggle, !busy);
+        enable(self.c.notify_test, !busy);
+        enable(self.c.notify_config, !busy);
+        for hwnd in [
+            self.c.os_customer,
+            self.c.os_phone,
+            self.c.os_kind,
+            self.c.os_code,
+            self.c.os_serial,
+            self.c.os_description,
+            self.c.os_defect,
+            self.c.os_service,
+            self.c.os_value,
+            self.c.os_status,
+            self.c.os_notes,
+            self.c.os_save,
+            self.c.os_register,
+            self.c.os_clear,
+            self.c.os_search_text,
+            self.c.os_search,
+            self.c.os_history,
+            self.c.os_list,
+        ] {
+            enable(hwnd, !busy);
+        }
         if !busy {
             unsafe { SendMessageW(self.c.progress, PBM_SETPOS, 0, 0) };
             set_text(self.c.status, "Pronto.");
@@ -1497,8 +1873,288 @@ impl App {
             if !model.is_empty() {
                 set_text(self.c.model, &model);
             }
+            // Fluxo guiado sem bloquear: preenche a OS e oferece o cadastro;
+            // se o serial já é conhecido, mostra cliente e histórico.
+            self.fill_os_from_selected_device();
         }
         self.refresh();
+    }
+
+    fn os_today_text(&self) -> String {
+        let p = now_parts();
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            p.year, p.month, p.day, p.hour, p.minute, p.second
+        )
+    }
+
+    fn selected_os_kind(&self) -> DeviceKind {
+        match combo_sel(self.c.os_kind) {
+            1 => DeviceKind::Computador,
+            2 => DeviceKind::Outro,
+            _ => DeviceKind::Impressora,
+        }
+    }
+
+    fn selected_os_status(&self) -> OrderStatus {
+        match combo_sel(self.c.os_status) {
+            1 => OrderStatus::Concluida,
+            2 => OrderStatus::Entregue,
+            _ => OrderStatus::Aberta,
+        }
+    }
+
+    fn refresh_os_panel(&mut self) {
+        let p = now_parts();
+        set_text(
+            self.c.os_date,
+            &format!("Data automática: {:02}/{:02}/{:04}", p.day, p.month, p.year),
+        );
+        let name = get_text(self.c.os_customer);
+        let phone = get_text(self.c.os_phone);
+        let code = get_text(self.c.os_code);
+        let serial = get_text(self.c.os_serial);
+        let stats = os_store::load(&data_folder())
+            .map(|db| os_store::return_stats(&db, &name, &phone, &code, &serial))
+            .unwrap_or(os_store::ReturnStats {
+                customer_orders: 0,
+                device_orders: 0,
+            });
+        let customer_text = if name.trim().is_empty() {
+            "Cliente: —".to_string()
+        } else {
+            format!(
+                "Cliente {}: {} OS anterior(es) — já voltou {} vez(es)",
+                name.trim(),
+                stats.customer_orders,
+                stats.customer_orders
+            )
+        };
+        set_text(
+            self.c.os_stats,
+            &format!(
+                "{customer_text}\r\nEste dispositivo: {} OS anterior(es) — retorno {} vez(es)",
+                stats.device_orders, stats.device_orders
+            ),
+        );
+    }
+
+    fn fill_os_from_selected_device(&mut self) {
+        let Some(dev) = self.selected_device() else {
+            return;
+        };
+        let serial = dev.serial().unwrap_or_default();
+        let model = dev.model_name();
+        combo_set_sel(self.c.os_kind, 0);
+        if !serial.is_empty() {
+            set_text(self.c.os_serial, &serial);
+        }
+        if !model.is_empty() {
+            set_text(self.c.os_description, &format!("Epson {model}"));
+        }
+        let db = os_store::load(&data_folder()).unwrap_or_default();
+        if let Some(device) = os_store::device_by_serial(&db, &serial).cloned() {
+            set_text(self.c.os_customer, &device.customer.name);
+            set_text(self.c.os_phone, &device.customer.phone);
+            set_text(self.c.os_code, &device.code);
+            if !device.description.is_empty() {
+                set_text(self.c.os_description, &device.description);
+            }
+            set_text(self.c.os_open, "Ver cliente/OS");
+            let history = os_store::history_by_serial(&db.orders, &serial);
+            set_text(
+                self.c.os_results,
+                &format!(
+                    "Cliente conhecido: {}\r\n\r\n{}",
+                    device.customer.name,
+                    os_store::format_orders(&history)
+                ),
+            );
+            self.log("Serial já conhecido no cadastro local de OS.");
+        } else {
+            set_text(self.c.os_open, "Cadastrar cliente/OS");
+            if !serial.is_empty() {
+                set_text(
+                    self.c.os_results,
+                    "Impressora ainda não cadastrada. Confira o nome do cliente na aba OS e salve a ordem de serviço antes do procedimento, se quiser.",
+                );
+            }
+        }
+        self.refresh_os_panel();
+    }
+
+    fn os_list_all(&mut self) {
+        match os_store::load(&data_folder()) {
+            Ok(db) => {
+                let orders = os_store::search_orders(&db.orders, "");
+                set_text(self.c.os_results, &os_store::format_orders(&orders));
+            }
+            Err(e) => set_text(
+                self.c.os_results,
+                &format!("Erro ao ler o banco local: {e}"),
+            ),
+        }
+        self.refresh_os_panel();
+    }
+
+    fn os_search(&mut self) {
+        let query = get_text(self.c.os_search_text);
+        match os_store::load(&data_folder()) {
+            Ok(db) => {
+                let orders = os_store::search_orders(&db.orders, &query);
+                set_text(self.c.os_results, &os_store::format_orders(&orders));
+            }
+            Err(e) => {
+                msgbox(self.hwnd, &e.to_string(), "OS", MB_OK | MB_ICONERROR);
+            }
+        }
+        self.refresh_os_panel();
+    }
+
+    fn os_history(&mut self) {
+        let code = get_text(self.c.os_code);
+        let serial = get_text(self.c.os_serial);
+        match os_store::load(&data_folder()) {
+            Ok(db) => {
+                let orders = if code.trim().is_empty() {
+                    os_store::history_by_serial(&db.orders, &serial)
+                } else {
+                    os_store::history_by_device_code(&db.orders, &code)
+                };
+                set_text(self.c.os_results, &os_store::format_orders(&orders));
+            }
+            Err(e) => {
+                msgbox(self.hwnd, &e.to_string(), "OS", MB_OK | MB_ICONERROR);
+            }
+        }
+        self.refresh_os_panel();
+    }
+
+    fn os_customer_from_form(&self) -> Customer {
+        Customer {
+            name: get_text(self.c.os_customer),
+            phone: get_text(self.c.os_phone),
+        }
+    }
+
+    fn os_register(&mut self) {
+        let result = os_store::register_customer_device(
+            &data_folder(),
+            NewDevice {
+                customer: self.os_customer_from_form(),
+                kind: self.selected_os_kind(),
+                serial: get_text(self.c.os_serial),
+                description: get_text(self.c.os_description),
+                code: get_text(self.c.os_code),
+            },
+        );
+        match result {
+            Ok(device) => {
+                set_text(self.c.os_code, &device.code);
+                self.log("Cliente/dispositivo cadastrado no banco local de OS.");
+                msgbox(
+                    self.hwnd,
+                    &format!(
+                        "Cliente cadastrado: {}\nDispositivo: {} — {}\nCódigo/serial: {}",
+                        device.customer.name,
+                        device.kind.as_str(),
+                        device.description,
+                        device.code
+                    ),
+                    "Cadastro de cliente/OS",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                self.os_history();
+            }
+            Err(e) => {
+                msgbox(
+                    self.hwnd,
+                    &e,
+                    "Cadastro de cliente/OS",
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+        self.refresh_os_panel();
+    }
+
+    fn os_save(&mut self) {
+        let value = match os_store::parse_money_cents(&get_text(self.c.os_value)) {
+            Ok(value) => value,
+            Err(e) => {
+                msgbox(self.hwnd, &e, "OS", MB_OK | MB_ICONWARNING);
+                return;
+            }
+        };
+        let serial = get_text(self.c.os_serial);
+        let description = get_text(self.c.os_description);
+        let result = os_store::append_order(
+            &data_folder(),
+            NewServiceOrder {
+                created_at: self.os_today_text(),
+                customer: self.os_customer_from_form(),
+                printer: Printer {
+                    serial: serial.clone(),
+                    model: description.clone(),
+                },
+                device_kind: self.selected_os_kind(),
+                device_code: get_text(self.c.os_code),
+                device_description: description,
+                reported_defect: get_text(self.c.os_defect),
+                service_done: get_text(self.c.os_service),
+                value_cents: value,
+                status: self.selected_os_status(),
+                notes: get_text(self.c.os_notes),
+            },
+        );
+        match result {
+            Ok(order) => {
+                set_text(self.c.os_code, &order.device.code);
+                self.log(&format!("OS nº {} salva no banco local.", order.number));
+                msgbox(
+                    self.hwnd,
+                    &format!(
+                        "OS nº {} salva para {}.\nDispositivo: {} ({})",
+                        order.number,
+                        order.customer.name,
+                        order.device.description,
+                        order.device.code
+                    ),
+                    "Ordem de serviço",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                set_text(self.c.os_defect, "");
+                set_text(self.c.os_service, "");
+                set_text(self.c.os_value, "");
+                set_text(self.c.os_notes, "");
+                self.os_history();
+            }
+            Err(e) => {
+                msgbox(self.hwnd, &e, "OS", MB_OK | MB_ICONWARNING);
+            }
+        }
+        self.refresh_os_panel();
+    }
+
+    fn os_clear(&mut self) {
+        for hwnd in [
+            self.c.os_customer,
+            self.c.os_phone,
+            self.c.os_code,
+            self.c.os_serial,
+            self.c.os_description,
+            self.c.os_defect,
+            self.c.os_service,
+            self.c.os_value,
+            self.c.os_notes,
+            self.c.os_search_text,
+        ] {
+            set_text(hwnd, "");
+        }
+        combo_set_sel(self.c.os_kind, 0);
+        combo_set_sel(self.c.os_status, 0);
+        set_text(self.c.os_open, "Cadastrar cliente/OS");
+        self.os_list_all();
     }
 
     fn search(&mut self) {
@@ -1529,7 +2185,7 @@ impl App {
                                 .unwrap_or_else(|| "(sem ID)".to_string())
                         ));
                         let mut dev = DeviceEntry::usb(info.device_path, info.id1284);
-                        dev.serial = dev.serial();
+                        dev.serial = info.serial.or_else(|| dev.serial());
                         // Nome instalado no Windows quando o modelo bate.
                         let model = dev.model_name();
                         if !model.is_empty() {
@@ -2195,6 +2851,89 @@ impl App {
                     MB_OK | MB_ICONINFORMATION,
                 );
             }
+            ID_OS_OPEN => {
+                self.fill_os_from_selected_device();
+                unsafe { SendMessageW(self.c.tabs, 0x130C, 2, 0) }; // TCM_SETCURSEL
+                self.show_tab(2);
+                self.refresh_os_panel();
+            }
+            ID_OS_SAVE => self.os_save(),
+            ID_OS_REGISTER => self.os_register(),
+            ID_OS_CLEAR => self.os_clear(),
+            ID_OS_SEARCH => self.os_search(),
+            ID_OS_HISTORY => self.os_history(),
+            ID_OS_LIST => self.os_list_all(),
+            ID_NOTIFY_TOGGLE => {
+                let enabled = checked(self.c.notify_toggle);
+                match crate::notify::set_enabled(&data_folder(), enabled) {
+                    Ok(_) => self.log(if enabled {
+                        "Notificação ao terminar a limpeza: ligada (configuração local)."
+                    } else {
+                        "Notificação ao terminar a limpeza: desligada."
+                    }),
+                    Err(e) => {
+                        msgbox(
+                            self.hwnd,
+                            &e.to_string(),
+                            "Notificação",
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+            ID_NOTIFY_CONFIG => match crate::notify::ensure_config_template(&data_folder()) {
+                Ok(path) => {
+                    self.log("Arquivo privado de notificação aberto para configuração.");
+                    unsafe {
+                        ShellExecuteW(
+                            self.hwnd,
+                            wide("open").as_ptr(),
+                            wide(&path.to_string_lossy()).as_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            SW_SHOW,
+                        );
+                    }
+                }
+                Err(e) => {
+                    msgbox(
+                        self.hwnd,
+                        &e.to_string(),
+                        "Notificação",
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            },
+            ID_NOTIFY_TEST => {
+                let model = self
+                    .selected_device()
+                    .map(|d| d.model_name())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| get_text(self.c.model));
+                self.log("Enviando notificação de teste...");
+                self.spawn("Testando notificação", false, move |tx, _cancel| {
+                    let notice = crate::notify::CleaningNotice {
+                        model,
+                        strength: "teste".into(),
+                        group: "teste".into(),
+                        result: "de teste".into(),
+                    };
+                    let (text, ok) = match crate::notify::send_if_configured(&data_folder(), &notice) {
+                        Ok(true) => ("Notificação de teste enviada.".to_string(), true),
+                        Ok(false) => (
+                            "Notificação não configurada ou desligada. Clique em 'Configurar notificação...', cole a URL do webhook no arquivo privado e ligue a opção.".to_string(),
+                            false,
+                        ),
+                        Err(e) => (e, false),
+                    };
+                    let _ = tx.send(Event::Message {
+                        title: "Notificação".to_string(),
+                        text,
+                        ok,
+                        show_dialog: true,
+                    });
+                });
+            }
             ID_NOZZLE => self.nozzle(),
             ID_CLEAN => self.clean(false),
             ID_AUTO => self.clean(true),
@@ -2206,7 +2945,7 @@ impl App {
             ID_HELP => {
                 msgbox(
                     self.hwnd,
-                    "1. Escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
+                    "1. Escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nOS (ordens de serviço): ao selecionar uma impressora, o botão 'Cadastrar cliente/OS' preenche serial/modelo e, se o serial já for conhecido, mostra cliente, histórico e retornos. O banco fica só neste computador, em Documentos\\Reprint Reset. Computador/outro equipamento recebe código gerado único.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
                     "Como usar",
                     MB_OK | MB_ICONINFORMATION,
                 );
@@ -2258,12 +2997,38 @@ fn run_head_worker(
         pick_interval: &mut pick,
         now: &now,
     };
+    let model = dev.model_name();
     let mut io = TargetIo::new(dev, Some(tx.clone()));
     let config = SequenceConfig::default();
     let result = match &plan {
         Some(plan) => run_cleaning_sequence(&mut io, plan, &config, &cancel, &mut cb),
         None => run_nozzle_check(&mut io, &config, &cancel, &mut cb),
     };
+    if let Some(plan) = &plan {
+        let result_text = match &result {
+            Ok(crate::app_ops::SequenceOutcome::Completed { .. }) => "concluída",
+            Ok(crate::app_ops::SequenceOutcome::StoppedBeforeSecondPower) => {
+                "parada após a primeira power cleaning"
+            }
+            Ok(crate::app_ops::SequenceOutcome::Cancelled { .. }) => "interrompida",
+            Err(_) => "falhou",
+        };
+        let notice = crate::notify::CleaningNotice {
+            model,
+            strength: plan.strength.name_pt().to_string(),
+            group: plan.group.name_pt().to_string(),
+            result: result_text.to_string(),
+        };
+        match crate::notify::send_if_configured(&data_folder(), &notice) {
+            Ok(true) => {
+                let _ = tx.send(Event::Log("Notificação enviada.".to_string()));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = tx.send(Event::Log(format!("Notificação não enviada: {e}")));
+            }
+        }
+    }
     match result {
         Ok(outcome) => {
             let text = match outcome {

@@ -15,3 +15,10 @@ clientes*
 *.pem
 *token*
 *senha*
+ordens_servico.jsonl
+*ordens*servico*
+os_*.jsonl
+dispositivos*.jsonl
+notificacao.txt
+notificacao*.txt
+webhook*

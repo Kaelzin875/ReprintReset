@@ -348,8 +348,7 @@ fn espera_pelo_fim() {
         wait_until_finished(|| seq.next().flatten(), config, &cancel, |_, _| {}, |_| {});
     assert_eq!(outcome, WaitOutcome::Finished);
     // Pronta o tempo todo = comando ignorado, não concluiu.
-    let (outcome, _, _) =
-        wait_until_finished(|| mk(0x04), config, &cancel, |_, _| {}, |_| {});
+    let (outcome, _, _) = wait_until_finished(|| mk(0x04), config, &cancel, |_, _| {}, |_| {});
     assert_eq!(outcome, WaitOutcome::NotStarted);
     // Sem status 3x = desconhecido.
     let (outcome, _, _) = wait_until_finished(|| None, config, &cancel, |_, _| {}, |_| {});

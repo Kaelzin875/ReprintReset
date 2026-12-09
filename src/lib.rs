@@ -14,6 +14,8 @@ pub mod maintenance;
 pub mod modeldb;
 mod modeldb_generated;
 pub mod netmaint;
+pub mod notify;
+pub mod os_store;
 pub mod service;
 pub mod snmp;
 pub mod update;

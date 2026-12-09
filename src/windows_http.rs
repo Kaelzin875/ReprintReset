@@ -87,11 +87,22 @@ impl Drop for OwnedHandle {
 }
 
 pub fn get(url: &str) -> Result<Vec<u8>, String> {
+    request("GET", url, None, None)
+}
+
+/// Requisição HTTPS genérica (GET/POST) para atualização e notificação.
+/// A URL nunca é incluída nas mensagens de erro (pode conter token).
+pub fn request(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> Result<Vec<u8>, String> {
     // O download de asset do GitHub redireciona para outro host e às vezes a
     // primeira resposta vem inválida (erro 12152); tenta de novo antes de desistir.
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match get_once(url) {
+        match request_once(method, url, body, content_type) {
             Ok(body) => return Ok(body),
             Err(e) => {
                 last_err = e;
@@ -102,11 +113,16 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
         }
     }
     Err(format!(
-        "não consegui baixar a atualização do GitHub ({last_err}). Confira a internet e tente de novo."
+        "requisição HTTPS falhou ({last_err}). Confira a internet e tente de novo."
     ))
 }
 
-fn get_once(url: &str) -> Result<Vec<u8>, String> {
+fn request_once(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "atualização só aceita HTTPS".to_string())?;
@@ -142,7 +158,7 @@ fn get_once(url: &str) -> Result<Vec<u8>, String> {
         }
         let request = OwnedHandle(WinHttpOpenRequest(
             connect.0,
-            wide("GET").as_ptr(),
+            wide(method).as_ptr(),
             wide(path).as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
@@ -161,16 +177,23 @@ fn get_once(url: &str) -> Result<Vec<u8>, String> {
         );
         let headers = if host == "api.github.com" {
             wide("Accept: application/vnd.github+json\r\n")
+        } else if let Some(content_type) = content_type {
+            wide(&format!("Accept: */*\r\nContent-Type: {content_type}\r\n"))
         } else {
             wide("Accept: */*\r\n")
         };
+        let body_bytes = body.unwrap_or("").as_bytes();
         if WinHttpSendRequest(
             request.0,
             headers.as_ptr(),
             u32::MAX, // -1: calcula o tamanho
-            std::ptr::null_mut(),
-            0,
-            0,
+            if body_bytes.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                body_bytes.as_ptr() as *mut std::ffi::c_void
+            },
+            body_bytes.len() as u32,
+            body_bytes.len() as u32,
             0,
         ) == 0
         {

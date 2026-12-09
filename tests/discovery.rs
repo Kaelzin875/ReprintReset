@@ -4,8 +4,8 @@
 
 use reprint_reset::discovery::{
     broadcast_address, build_installed_printers, extract_host, find_ipv4, redact_serial,
-    sanitize_serial, serial_from_ieee1284, serial_from_usb_instance, subnet_broadcasts,
-    InstalledKind, RegistryPort, RegistryPrinter, WsdDevice,
+    sanitize_serial, serial_from_ieee1284, serial_from_parent_instance, serial_from_usb_instance,
+    subnet_broadcasts, InstalledKind, RegistryPort, RegistryPrinter, WsdDevice,
 };
 use reprint_reset::service::{self, DeviceEntry};
 use reprint_reset::snmp;
@@ -212,6 +212,32 @@ fn serial_ieee1284_e_usb() {
     assert_eq!(sanitize_serial("  X123456789 "), Some("X123456789".into()));
     assert_eq!(sanitize_serial("00000000"), None);
     assert_eq!(sanitize_serial("tem espaço aqui"), None);
+
+    // Devnode pai USB: último segmento é o iSerialNumber.
+    assert_eq!(
+        serial_from_parent_instance(r"USB\VID_04B8&PID_1148\X123456789").as_deref(),
+        Some("X123456789")
+    );
+    // Serial como ASCII codificado em hex no instance ID.
+    assert_eq!(
+        serial_from_parent_instance(r"USB\VID_04B8&PID_1148\58313233343536373839").as_deref(),
+        Some("X123456789")
+    );
+    assert_eq!(
+        serial_from_usb_instance(r"\\?\usb#vid_04b8&pid_1148#58313233343536373839#{28d78fad}")
+            .as_deref(),
+        Some("X123456789")
+    );
+    // Pai/interface com instância gerada pelo Windows não vira serial.
+    assert_eq!(
+        serial_from_parent_instance(r"USB\VID_04B8&PID_1148&MI_00\7&2f3a1b2c&0&0000"),
+        None
+    );
+    assert_eq!(
+        serial_from_parent_instance(r"USB\VID_04B8&PID_1148\6&2f3a1b2c&0&1"),
+        None
+    );
+    assert_eq!(serial_from_parent_instance(r"USB\VID_04B8&PID_1148"), None);
 }
 
 #[test]
