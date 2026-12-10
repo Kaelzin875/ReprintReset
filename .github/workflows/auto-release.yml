@@ -48,5 +48,3 @@ jobs:
             ReprintResetRust.exe
             ReprintResetRust.exe.sha256
           generate_release_notes: true
-
-Depois me avisa que criou, que eu confirmo e já deixo as próximas releases automáticas.
