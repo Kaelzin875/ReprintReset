@@ -29,8 +29,8 @@ use crate::os_store::{
 use crate::service::{self, DeviceEntry, OperationResult};
 use crate::update::{self, AutoUpdateDecision, AutoUpdateSchedule, Release, RestartDecision};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin, Modal,
-    RichText, ScrollArea, Shadow, Stroke, TextEdit, TextureHandle, TextureOptions, ViewportBuilder,
+    self, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Margin, Modal, RichText,
+    ScrollArea, Shadow, Stroke, TextEdit, TextureHandle, TextureOptions, ViewportBuilder,
     ViewportCommand, Visuals,
 };
 use std::collections::VecDeque;
@@ -61,6 +61,7 @@ enum Tab {
     Cabeca,
     Os,
     Registro,
+    Informacoes,
 }
 
 /// Ação aguardando confirmação no diálogo modal.
@@ -1604,7 +1605,7 @@ impl App {
             Event::Failed(e) => {
                 self.log(&format!("ERRO: {e}"));
                 self.auto_status = "Parado. Veja o registro.".to_string();
-                self.dialogs.push_back(Dialog::info("Reprint Reset", e));
+                self.dialogs.push_back(Dialog::info("Reprint OS", e));
                 self.end_busy(ctx);
             }
         }
@@ -1713,42 +1714,119 @@ impl App {
         }
     }
 
-    fn header_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+    fn nav_item(&mut self, ui: &mut egui::Ui, tab: Tab, icon: &str, label: &str) {
+        let selected = self.tab == tab;
+        let button = egui::Button::new(
+            RichText::new(format!("{icon}   {label}"))
+                .size(15.5)
+                .strong()
+                .color(if selected {
+                    WHITE
+                } else {
+                    Color32::from_rgb(0xC9, 0xD8, 0xEA)
+                }),
+        )
+        .fill(if selected {
+            BLUE
+        } else {
+            Color32::from_rgb(0x14, 0x14, 0x14)
+        })
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(12))
+        .min_size(egui::vec2(ui.available_width(), 42.0));
+        if ui.add(button).clicked() {
+            self.tab = tab;
+        }
+    }
+
+    fn sidebar_ui(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
             ui.add(
-                egui::Image::new((self.logo.id(), egui::vec2(58.0, 58.0)))
-                    .corner_radius(CornerRadius::same(14)),
+                egui::Image::new((self.logo.id(), egui::vec2(86.0, 86.0)))
+                    .corner_radius(CornerRadius::same(20)),
             );
             ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Reprint").size(27.0).strong().color(WHITE));
-                ui.label(
-                    RichText::new("Reprint Reset — almofadas e cabeça de impressão Epson")
-                        .size(14.0)
-                        .color(Color32::from_rgb(0xC9, 0xD8, 0xEA)),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if header_button(ui, "Sobre") {
-                    self.dialogs.push_back(Dialog::info(
-                        "Sobre",
-                        format!(
-                            "Reprint Reset {} (Rust)\n\nLê e zera os contadores de almofadas de tinta de impressoras Epson, por USB (IEEE 1284.4) ou rede (SNMP).\n\nBase de modelos: projeto reinkpy.\nLicença: GNU AGPL 3.0 ou posterior. Este programa é software livre e vem SEM GARANTIA. Quem distribuir o programa deve disponibilizar também o código-fonte.\n\nNão é um produto da Seiko Epson Corporation.",
-                            update::CURRENT_VERSION
-                        ),
-                    ));
+            ui.label(RichText::new("Reprint OS").size(25.0).strong().color(WHITE));
+            ui.label(
+                RichText::new("Sistema Reprint")
+                    .size(13.5)
+                    .color(Color32::from_rgb(0xC9, 0xD8, 0xEA)),
+            );
+        });
+        ui.add_space(18.0);
+        self.nav_item(ui, Tab::Almofadas, "◉", "Almofadas");
+        self.nav_item(ui, Tab::Cabeca, "▦", "Cabeça");
+        self.nav_item(ui, Tab::Os, "▤", "Ordens de serviço");
+        self.nav_item(ui, Tab::Registro, "☰", "Registro");
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(10.0);
+        // Ícone de informação: abre o painel da impressora/modelo/serial.
+        self.nav_item(ui, Tab::Informacoes, "ⓘ", "Informações");
+        ui.add_space(18.0);
+        if header_button(ui, "Como usar") {
+            self.dialogs.push_back(Dialog::info(
+                "Como usar",
+                "1. Clique no ícone de informações (i) na lateral, escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo no painel de informações. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Em Almofadas, clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nOS (ordens de serviço): ao selecionar uma impressora, o botão 'Cadastrar cliente/OS' preenche serial/modelo e, se o serial já for conhecido, mostra cliente, histórico e retornos. O banco fica só neste computador, em Documentos\\Reprint Reset. Computador/outro equipamento recebe código gerado único.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
+            ));
+        }
+        if header_button(ui, "Sobre") {
+            self.dialogs.push_back(Dialog::info(
+                "Sobre",
+                format!(
+                    "Reprint OS {} (Rust)\n\nSistema Reprint para assistência de impressoras e computadores: contadores de almofadas, cabeça de impressão e ordens de serviço.\n\nBase de modelos: projeto reinkpy.\nLicença: GNU AGPL 3.0 ou posterior. Este programa é software livre e vem SEM GARANTIA. Quem distribuir o programa deve disponibilizar também o código-fonte.\n\nNão é um produto da Seiko Epson Corporation.",
+                    update::CURRENT_VERSION
+                ),
+            ));
+        }
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(format!("versão {}", update::CURRENT_VERSION))
+                .size(12.5)
+                .color(Color32::from_rgb(0x8F, 0xA6, 0xBC)),
+        );
+    }
+
+    /// Resumo compacto da impressora: mantém o essencial visível sem
+    /// poluir a tela; os detalhes ficam no painel de informações (i).
+    fn printer_summary_ui(&mut self, ui: &mut egui::Ui) {
+        let busy = self.state.busy;
+        card().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let device = self.selected_device();
+                let name = device
+                    .as_ref()
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "Nenhuma impressora selecionada".to_string());
+                ui.label(RichText::new("🖨").size(18.0).color(BLUE));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(name).strong().color(INK));
+                    let model = if self.model_text.trim().is_empty() {
+                        "modelo não definido".to_string()
+                    } else {
+                        format!("Modelo {}", self.model_text.trim())
+                    };
+                    let serial = device
+                        .as_ref()
+                        .and_then(|d| d.serial())
+                        .unwrap_or_else(|| "não informado".to_string());
+                    ui.label(
+                        RichText::new(format!("{model}  •  Nº de série: {serial}"))
+                            .small()
+                            .color(MUTED),
+                    );
+                });
+                if primary_button(ui, "Procurar impressoras", !busy) {
+                    self.search();
                 }
-                if header_button(ui, "Como usar") {
-                    self.dialogs.push_back(Dialog::info(
-                        "Como usar",
-                        "1. Escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nOS (ordens de serviço): ao selecionar uma impressora, o botão 'Cadastrar cliente/OS' preenche serial/modelo e, se o serial já for conhecido, mostra cliente, histórico e retornos. O banco fica só neste computador, em Documentos\\Reprint Reset. Computador/outro equipamento recebe código gerado único.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
-                    ));
+                if secondary_button(ui, "ⓘ Informações", !busy) {
+                    self.tab = Tab::Informacoes;
                 }
-                ui.label(
-                    RichText::new(format!("versão {}", update::CURRENT_VERSION))
-                        .size(13.0)
-                        .color(Color32::from_rgb(0xC9, 0xD8, 0xEA)),
-                );
+                let os_label = self.os_open_label.clone();
+                if secondary_button(ui, &os_label, !busy) {
+                    self.fill_os_from_selected_device();
+                    self.tab = Tab::Os;
+                }
             });
         });
     }
@@ -1814,7 +1892,7 @@ impl App {
     fn printer_ui(&mut self, ui: &mut egui::Ui) {
         let busy = self.state.busy;
         card().show(ui, |ui| {
-            section_title(ui, "Impressora e modelo");
+            section_title(ui, "Informações da impressora");
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.radio_value(&mut self.conn_usb, true, "USB");
@@ -1937,34 +2015,6 @@ impl App {
                     self.check_update();
                 }
             });
-        });
-    }
-
-    fn tabs_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (Tab::Almofadas, "Almofadas (reset do contador)"),
-                (Tab::Cabeca, "Cabeça de impressão"),
-                (Tab::Os, "OS (ordens de serviço)"),
-                (Tab::Registro, "Registro (detalhes)"),
-            ] {
-                let selected = self.tab == tab;
-                let button = egui::Button::new(RichText::new(label).strong().color(if selected {
-                    WHITE
-                } else {
-                    INK
-                }))
-                .fill(if selected { BLUE } else { WHITE })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if selected { BLUE } else { FIELD_BORDER },
-                ))
-                .corner_radius(CornerRadius::same(18))
-                .min_size(egui::vec2(0.0, 38.0));
-                if ui.add(button).clicked() {
-                    self.tab = tab;
-                }
-            }
         });
     }
 
@@ -2412,7 +2462,7 @@ impl eframe::App for App {
                 .any(|d| matches!(d.kind, DialogKind::CloseWhileBusy));
             if !already {
                 self.dialogs.push_back(Dialog {
-                    title: "Reprint Reset".to_string(),
+                    title: "Reprint OS".to_string(),
                     text:
                         "Uma operação ainda está em andamento. Parar e fechar quando ela terminar?"
                             .to_string(),
@@ -2425,13 +2475,15 @@ impl eframe::App for App {
         self.sync_state();
         self.refresh_os_panel();
 
-        egui::TopBottomPanel::top("header")
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(228.0)
             .frame(
                 Frame::new()
                     .fill(BLACK)
-                    .inner_margin(Margin::symmetric(18, 12)),
+                    .inner_margin(Margin::symmetric(16, 18)),
             )
-            .show(ctx, |ui| self.header_ui(ui));
+            .show(ctx, |ui| self.sidebar_ui(ui));
         egui::TopBottomPanel::bottom("status-bar")
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(18, 6)))
             .show(ctx, |ui| {
@@ -2446,15 +2498,14 @@ impl eframe::App for App {
                         self.update_banner_ui(ui, ctx);
                         self.guided_ui(ui);
                         ui.add_space(12.0);
-                        self.printer_ui(ui);
+                        self.printer_summary_ui(ui);
                         ui.add_space(12.0);
-                        self.tabs_ui(ui);
-                        ui.add_space(10.0);
                         match self.tab {
                             Tab::Almofadas => self.almofadas_ui(ui),
                             Tab::Cabeca => self.cabeca_ui(ui),
                             Tab::Os => self.os_ui(ui),
                             Tab::Registro => self.registro_ui(ui),
+                            Tab::Informacoes => self.printer_ui(ui),
                         }
                     });
             });
@@ -2475,17 +2526,14 @@ pub fn run() -> Result<(), String> {
     };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title(format!(
-                "Reprint {} — almofadas e cabeça Epson",
-                update::CURRENT_VERSION
-            ))
+            .with_title("Reprint OS")
             .with_inner_size([1100.0, 840.0])
             .with_min_inner_size([920.0, 640.0])
             .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
-        "Reprint Reset",
+        "Reprint OS",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )

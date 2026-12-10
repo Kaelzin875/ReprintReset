@@ -1,4 +1,4 @@
-# Reprint — Reprint Reset 2.0.4 (Rust)
+# Reprint OS 2.1.0 (Rust)
 
 Port da versão C# 1.1.1 para Rust. O núcleo usa só a biblioteca padrão; a
 interface gráfica padrão no Windows usa egui/eframe (dependência só do alvo
@@ -21,7 +21,7 @@ Windows). Licença AGPL-3.0-or-later.
   power cleaning exige conferência explícita de tanques/almofada/vazamentos;
   se o fim de uma power não for confirmado, a sequência para.
 - Interface gráfica moderna do Windows (egui/eframe, OpenGL/glow): abrir o
-  exe sem argumentos mostra a janela guiada em português com widgets
+  exe sem argumentos mostra a janela guiada em português (título só "Reprint OS"), com coluna lateral esquerda de navegação (Almofadas, Cabeça, Ordens de serviço, Registro e ícone de informações ⓘ que abre o painel com impressora, modelo, seleção e número de série) e resumo compacto da impressora, com widgets
   arredondados de verdade (botões, combos, radios, checkboxes, campos de
   texto e abas em pílulas desenhados pelo egui, sem controles nativos
   quadrados disfarçados), cartões brancos com sombra leve e paleta só da
@@ -30,7 +30,7 @@ Windows). Licença AGPL-3.0-or-later.
   Paridade completa com a GUI anterior: painel de estado/próximo passo,
   busca USB/rede, IP manual, seleção de impressora, modelo editável com
   combo de busca na base, serial exibido (nunca registrado),
-  cadastrar/ver cliente/OS, abas Almofadas (ler/zerar com tabela Situação,
+  cadastrar/ver cliente/OS, seções Almofadas (ler/zerar com tabela Situação,
   salvar leitura, restaurar backup por diálogo ou caminho, dump EEPROM,
   guia de níveis de tinta, abrir pasta), Cabeça (teste de bicos,
   força/grupo, limpeza avulsa e automáticas com quantidade/intervalo/parar/
@@ -66,13 +66,24 @@ Windows). Licença AGPL-3.0-or-later.
   comando TI de manutenção.
 - Notificação opcional ao terminar a limpeza (sucesso/falha) por bot do
   Telegram (BotFather), com campos de token (mascarado), chat ID e mensagem
-  personalizável na aba Cabeça, liga/desliga, Salvar e Testar notificação.
+  personalizável na seção Cabeça, liga/desliga, Salvar e Testar notificação.
   Token/chat ID ficam só no arquivo privado local
   `Documentos\Reprint Reset\notificacao.txt` (fora do GitHub, no
   `.gitignore`, nunca no registro nem em erros); sem configuração, nada é
   enviado e nenhum erro aparece. A mensagem leva só modelo, força/grupo e
   resultado — sem serial e sem dados de cliente. Webhook genérico continua
   como alternativa no mesmo arquivo.
+
+## Windows 7 (notebook de campo)
+
+Cada release anexa também `ReprintResetWin7.exe` (+ `.sha256`), compilado
+sem egui/OpenGL (abre a GUI Win32) e com toolchain Rust 1.77.2, cuja
+biblioteca padrão ainda suporta o Windows 7; ele evita APIs pós-Win7 e o
+atualizador dele só baixa o asset Win7, nunca o principal. Todas as funções
+de impressora/OS funcionam igual. Limitação: Telegram e atualização
+automática usam HTTPS/TLS 1.2 do WinHTTP do sistema — no Windows 7 isso
+exige o sistema atualizado (TLS 1.2 habilitado); sem isso, essas duas
+funções falham com erro de rede tratado, sem travar o programa.
 
 ## Limitações conhecidas
 

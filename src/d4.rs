@@ -111,12 +111,12 @@ impl<D: RawDevice> D4Link<D> {
     }
 
     pub fn open_channel(&mut self, sid: u8) -> std::io::Result<()> {
-        let p: &[u8] = if self.rev == 0x10 {
-            &[sid, sid, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+        let p: Vec<u8> = if self.rev == 0x10 {
+            vec![sid, sid, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
         } else {
-            &[sid, sid, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]
+            vec![sid, sid, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00]
         };
-        let r = self.transact(0x01, p, 1).ok_or_else(|| {
+        let r = self.transact(0x01, &p, 1).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "D4: sem resposta ao abrir o canal de controle.",
@@ -129,12 +129,12 @@ impl<D: RawDevice> D4Link<D> {
     }
 
     pub fn close_channel(&mut self, sid: u8) {
-        let p: &[u8] = if self.rev == 0x10 {
-            &[sid, sid, 0x00]
+        let p: Vec<u8> = if self.rev == 0x10 {
+            vec![sid, sid, 0x00]
         } else {
-            &[sid, sid]
+            vec![sid, sid]
         };
-        let _ = self.transact(0x02, p, 1);
+        let _ = self.transact(0x02, &p, 1);
     }
 
     /// Envia dados num canal e espera a resposta no mesmo canal.
@@ -184,12 +184,11 @@ impl<D: RawDevice> D4Link<D> {
                 if self.credit(cid) >= cost {
                     break;
                 }
-                let req: &[u8] = if self.rev == 0x10 {
-                    &[psid, ssid, 0x00, 0x80, 0xFF, 0xFF]
+                let req: Vec<u8> = if self.rev == 0x10 {
+                    vec![psid, ssid, 0x00, 0x80, 0xFF, 0xFF]
                 } else {
-                    &[psid, ssid, 0x00, 0x00]
+                    vec![psid, ssid, 0x00, 0x00]
                 };
-                let req = req.to_vec();
                 let _ = self.transact(0x04, &req, 1); // CreditRequest
             }
             if self.credit(cid) < cost {

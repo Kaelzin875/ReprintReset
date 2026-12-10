@@ -154,11 +154,8 @@ fn string_values(key: &Key) -> BTreeMap<String, String> {
             continue;
         }
         let units: Vec<u16> = data[..data_len2 as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         // REG_MULTI_SZ: fica a primeira cadeia não vazia.
         let text = std::ffi::OsString::from_wide(&units)

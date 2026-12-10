@@ -16,6 +16,7 @@ const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
 const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
 const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
 const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
+#[cfg(not(feature = "win7"))]
 const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
 
 #[link(name = "winhttp")]
@@ -144,6 +145,12 @@ fn request_once(
         if session.0.is_null() {
             return Err(format!("WinHttpOpen falhou ({})", GetLastError()));
         }
+        // No Windows 7 o WinHTTP não conhece TLS 1.3: pede só TLS 1.2
+        // (exige as atualizações do sistema; sem elas, degrada com erro
+        // de rede tratado, sem travar o programa).
+        #[cfg(feature = "win7")]
+        let protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        #[cfg(not(feature = "win7"))]
         let protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         WinHttpSetOption(
             session.0,

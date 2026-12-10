@@ -11,8 +11,16 @@ use std::path::{Path, PathBuf};
 
 pub const REPO_OWNER: &str = "Kaelzin875";
 pub const REPO_NAME: &str = "ReprintReset";
+#[cfg(not(feature = "win7"))]
 pub const ASSET_EXE: &str = "ReprintResetRust.exe";
+#[cfg(not(feature = "win7"))]
 pub const ASSET_SHA256: &str = "ReprintResetRust.exe.sha256";
+// O executável Windows 7 só se atualiza pelo asset Win7, nunca pelo
+// principal (egui/OpenGL e APIs atuais), para não se quebrar sozinho.
+#[cfg(feature = "win7")]
+pub const ASSET_EXE: &str = "ReprintResetWin7.exe";
+#[cfg(feature = "win7")]
+pub const ASSET_SHA256: &str = "ReprintResetWin7.exe.sha256";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn latest_release_api_url() -> String {
@@ -384,7 +392,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.as_chunks::<64>().0 {
+    for chunk in msg.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

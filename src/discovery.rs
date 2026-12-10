@@ -451,9 +451,7 @@ pub fn decode_usb_serial_candidate(raw: &str) -> Option<String> {
     {
         let bytes: Option<Vec<u8>> = candidate
             .as_bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
+            .chunks_exact(2)
             .map(|pair| {
                 let text = std::str::from_utf8(pair).ok()?;
                 u8::from_str_radix(text, 16).ok()

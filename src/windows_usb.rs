@@ -400,7 +400,7 @@ fn device_instance_id(dev_inst: u32) -> Option<String> {
 
 fn read_utf16z(bytes: &[u8]) -> String {
     let mut units = Vec::new();
-    for pair in bytes.as_chunks::<2>().0 {
+    for pair in bytes.chunks_exact(2) {
         let unit = u16::from_le_bytes([pair[0], pair[1]]);
         if unit == 0 {
             break;

@@ -7,10 +7,13 @@
 //! gráfica padrão no Windows é egui/eframe (`egui_gui`, dependência só
 //! Windows), com a antiga Win32 mantida como alternativa.
 
+// chunks_exact (não as_chunks) para compilar na toolchain 1.77.2 do Win7.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 pub mod app_ops;
 pub mod d4;
 pub mod discovery;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "egui-gui"))]
 pub mod egui_gui;
 pub mod epson;
 #[cfg(windows)]

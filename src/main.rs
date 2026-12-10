@@ -28,8 +28,15 @@ fn main() -> ExitCode {
     if args.is_empty() || args == ["gui-win32"] {
         #[cfg(windows)]
         {
-            let result = if args.is_empty() {
-                reprint_reset::egui_gui::run()
+            let result = if args.is_empty() && cfg!(feature = "egui-gui") {
+                #[cfg(feature = "egui-gui")]
+                {
+                    reprint_reset::egui_gui::run()
+                }
+                #[cfg(not(feature = "egui-gui"))]
+                {
+                    reprint_reset::windows_gui::run()
+                }
             } else {
                 reprint_reset::windows_gui::run()
             };

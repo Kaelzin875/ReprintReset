@@ -380,6 +380,7 @@ extern "system" {
     fn SetCursor(cursor: isize) -> isize;
     fn GetConsoleWindow() -> Hwnd;
     fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
+    #[cfg(not(feature = "win7"))]
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn SetProcessDPIAware() -> i32;
     fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> isize;
@@ -3743,6 +3744,11 @@ pub fn run() -> Result<(), String> {
             }
         }
         // Consciência de DPI (texto nítido em telas escaladas).
+        // SetProcessDpiAwarenessContext é do Windows 10: no build Win7
+        // nem é importado, usa só o SetProcessDPIAware (Vista+).
+        #[cfg(feature = "win7")]
+        SetProcessDPIAware();
+        #[cfg(not(feature = "win7"))]
         if SetProcessDpiAwarenessContext(-4) == 0 {
             SetProcessDPIAware();
         }
@@ -3771,11 +3777,7 @@ pub fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            wide(&format!(
-                "Reprint {} — almofadas e cabeça Epson",
-                update::CURRENT_VERSION
-            ))
-            .as_ptr(),
+            wide("Reprint OS").as_ptr(),
             WS_OVERLAPPEDWINDOW,
             10,
             10,
