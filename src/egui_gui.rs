@@ -309,9 +309,14 @@ struct App {
     os_defect: String,
     os_service: String,
     os_value: String,
+    os_paid: String,
+    os_due_date: String,
     os_status: OrderStatus,
     os_notes: String,
     os_search_text: String,
+    os_finance_number: String,
+    os_finance_paid: String,
+    os_finance_due: String,
     os_results: String,
     os_stats: String,
     os_stats_key: (String, String, String, String),
@@ -408,9 +413,14 @@ impl App {
             os_defect: String::new(),
             os_service: String::new(),
             os_value: String::new(),
+            os_paid: String::new(),
+            os_due_date: String::new(),
             os_status: OrderStatus::Aberta,
             os_notes: String::new(),
             os_search_text: String::new(),
+            os_finance_number: String::new(),
+            os_finance_paid: String::new(),
+            os_finance_due: String::new(),
             os_results: String::new(),
             os_stats: String::new(),
             os_stats_key: Default::default(),
@@ -463,6 +473,8 @@ impl App {
                 app.os_defect = draft.defect;
                 app.os_service = draft.service;
                 app.os_value = draft.value;
+                app.os_paid = draft.paid;
+                app.os_due_date = draft.due_date;
                 app.os_status = draft.status;
                 app.os_notes = draft.notes;
                 app.os_search_text = draft.search;
@@ -1015,6 +1027,8 @@ impl App {
             defect: self.os_defect.clone(),
             service: self.os_service.clone(),
             value: self.os_value.clone(),
+            paid: self.os_paid.clone(),
+            due_date: self.os_due_date.clone(),
             status: self.os_status,
             notes: self.os_notes.clone(),
             search: self.os_search_text.clone(),
@@ -1353,6 +1367,13 @@ impl App {
                 return;
             }
         };
+        let paid = match os_store::parse_money_cents(&self.os_paid) {
+            Ok(paid) => paid,
+            Err(e) => {
+                self.dialogs.push_back(Dialog::info("OS", e));
+                return;
+            }
+        };
         let result = os_store::append_order(
             &data_folder(),
             NewServiceOrder {
@@ -1368,6 +1389,8 @@ impl App {
                 reported_defect: self.os_defect.clone(),
                 service_done: self.os_service.clone(),
                 value_cents: value,
+                paid_cents: paid,
+                due_date: self.os_due_date.clone(),
                 status: self.os_status,
                 notes: self.os_notes.clone(),
             },
@@ -1389,6 +1412,8 @@ impl App {
                 self.os_defect.clear();
                 self.os_service.clear();
                 self.os_value.clear();
+                self.os_paid.clear();
+                self.os_due_date.clear();
                 self.os_notes.clear();
                 self.os_history();
             }
@@ -1396,6 +1421,83 @@ impl App {
         }
         self.os_stats_key = Default::default();
         self.refresh_os_panel();
+    }
+
+    /// Atualiza pago/vencimento de uma OS já salva e regenera a exportação.
+    fn os_update_finance(&mut self) {
+        let number: u64 = match self.os_finance_number.trim().parse() {
+            Ok(number) if number > 0 => number,
+            _ => {
+                self.dialogs.push_back(Dialog::info(
+                    "Finanças",
+                    "Informe o número da OS que você quer atualizar.",
+                ));
+                return;
+            }
+        };
+        let paid = match os_store::parse_money_cents(&self.os_finance_paid) {
+            Ok(paid) => paid,
+            Err(e) => {
+                self.dialogs.push_back(Dialog::info("Finanças", e));
+                return;
+            }
+        };
+        match os_store::update_order_finance(
+            &data_folder(),
+            number,
+            paid,
+            &self.os_finance_due,
+            &self.os_today_text(),
+        ) {
+            Ok(order) => {
+                self.log(&format!(
+                    "Cobrança da OS nº {} atualizada; finanças exportadas.",
+                    order.number
+                ));
+                self.dialogs.push_back(Dialog::info(
+                    "Finanças",
+                    format!(
+                        "OS nº {} atualizada.\nPago: {} — saldo: {}{}",
+                        order.number,
+                        os_store::format_money(order.paid_cents),
+                        os_store::format_money(order.balance_cents()),
+                        if order.due_date.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nCobrar em {}", order.due_date)
+                        }
+                    ),
+                ));
+                self.os_search_text = order.number.to_string();
+                self.os_search();
+            }
+            Err(e) => self.dialogs.push_back(Dialog::info("Finanças", e)),
+        }
+        self.os_stats_key = Default::default();
+        self.refresh_os_panel();
+    }
+
+    /// Gera `financas_reprint.json` para enviar ao Muse/WhatsApp e alimentar
+    /// o espaço de finanças no celular.
+    fn os_export_finance(&mut self) {
+        let p = now_parts();
+        let today = format!("{:04}-{:02}-{:02}", p.year, p.month, p.day);
+        match os_store::export_finance(&data_folder(), &self.os_today_text(), &today) {
+            Ok(path) => {
+                self.log("Finanças exportadas para o arquivo privado local.");
+                self.dialogs.push_back(Dialog::info(
+                    "Exportar finanças",
+                    format!(
+                        "Arquivo gerado:\n{}\n\nEnvie esse arquivo para o Muzi pelo WhatsApp ou pelo Muse para atualizar o espaço de finanças no celular. Ele tem dados de clientes: não publique no GitHub.",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(e) => self.dialogs.push_back(Dialog::info(
+                "Exportar finanças",
+                format!("Não consegui exportar as finanças: {e}"),
+            )),
+        }
     }
 
     fn os_clear(&mut self) {
@@ -1407,8 +1509,13 @@ impl App {
         self.os_defect.clear();
         self.os_service.clear();
         self.os_value.clear();
+        self.os_paid.clear();
+        self.os_due_date.clear();
         self.os_notes.clear();
         self.os_search_text.clear();
+        self.os_finance_number.clear();
+        self.os_finance_paid.clear();
+        self.os_finance_due.clear();
         self.os_kind = DeviceKind::Impressora;
         self.os_status = OrderStatus::Aberta;
         self.os_open_label = "Cadastrar cliente/OS".to_string();
@@ -1790,7 +1897,7 @@ impl App {
         if header_button(ui, "Como usar") {
             self.dialogs.push_back(Dialog::info(
                 "Como usar",
-                "1. Clique no ícone de informações (i) na lateral, escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo no painel de informações. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Em Almofadas, clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nOS (ordens de serviço): ao selecionar uma impressora, o botão 'Cadastrar cliente/OS' preenche serial/modelo e, se o serial já for conhecido, mostra cliente, histórico e retornos. O banco fica só neste computador, em Documentos\\Reprint Reset. Computador/outro equipamento recebe código gerado único.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
+                "1. Clique no ícone de informações (i) na lateral, escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo no painel de informações. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Em Almofadas, clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nOS (ordens de serviço): ao selecionar uma impressora, o botão 'Cadastrar cliente/OS' preenche serial/modelo e, se o serial já for conhecido, mostra cliente, histórico e retornos. O banco fica só neste computador, em Documentos\\Reprint Reset. Computador/outro equipamento recebe código gerado único. Em Pago/cobrar em você registra quanto o cliente já pagou e o dia de cobrar o saldo; Exportar finanças gera financas_reprint.json para enviar ao Muzi e atualizar o espaço de finanças no celular.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
             ));
         }
         if header_button(ui, "Sobre") {
@@ -2367,6 +2474,12 @@ impl App {
                     });
                 });
                 ui.end_row();
+                ui.label("Pago / cobrar em:");
+                ui.horizontal(|ui| {
+                    field(ui, &mut self.os_paid, 130.0, !busy);
+                    field(ui, &mut self.os_due_date, 170.0, !busy);
+                });
+                ui.end_row();
                 ui.label("Observações:");
                 ui.add_enabled(
                     !busy,
@@ -2385,13 +2498,16 @@ impl App {
             if primary_button(ui, "Cadastrar cliente/dispositivo", !busy) {
                 self.os_register();
             }
+            if secondary_button(ui, "Exportar finanças", !busy) {
+                self.os_export_finance();
+            }
             if secondary_button(ui, "Limpar", !busy) {
                 self.os_clear();
             }
         });
         ui.label(
             RichText::new(
-                "Impressora é marcada pelo nº de série; computador/outro recebe código único gerado pelo app (campo ao lado do tipo).",
+                "Impressora é marcada pelo nº de série; computador/outro recebe código único gerado pelo app (campo ao lado do tipo). Pago é quanto o cliente já pagou; cobrar em é o dia de cobrar o saldo (DD/MM/AAAA). Ao salvar, as finanças são exportadas automaticamente.",
             )
             .small()
             .color(MUTED),
@@ -2434,6 +2550,24 @@ impl App {
                 self.os_list_all();
             }
         });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Atualizar cobrança de uma OS já salva:").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("OS nº:");
+            field(ui, &mut self.os_finance_number, 70.0, !busy);
+            ui.label("Pago:");
+            field(ui, &mut self.os_finance_paid, 110.0, !busy);
+            ui.label("Cobrar em:");
+            field(ui, &mut self.os_finance_due, 120.0, !busy);
+            if primary_button(ui, "Atualizar cobrança", !busy) {
+                self.os_update_finance();
+            }
+        });
+        ui.label(
+            RichText::new("Data no formato DD/MM/AAAA. A exportação financeira é refeita na hora.")
+                .small()
+                .color(MUTED),
+        );
     }
 
     fn registro_ui(&mut self, ui: &mut egui::Ui) {

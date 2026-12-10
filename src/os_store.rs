@@ -17,6 +17,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const OS_FILE_NAME: &str = "ordens_servico.jsonl";
+/// Exportação financeira privada para alimentar o espaço de finanças no
+/// celular (via Muse/WhatsApp). Contém dados de clientes: nunca publicar.
+pub const FINANCE_EXPORT_FILE_NAME: &str = "financas_reprint.json";
 /// Rascunho temporário do formulário de OS, só para atravessar o reinício
 /// automático após atualização; fica na pasta privada de dados.
 pub const OS_DRAFT_FILE_NAME: &str = "os_rascunho.json";
@@ -116,8 +119,19 @@ pub struct ServiceOrder {
     pub reported_defect: String,
     pub service_done: String,
     pub value_cents: i64,
+    /// Quanto o cliente já pagou desta OS, em centavos.
+    pub paid_cents: i64,
+    /// Dia de cobrar o saldo, `AAAA-MM-DD`; vazio = sem vencimento definido.
+    pub due_date: String,
     pub status: OrderStatus,
     pub notes: String,
+}
+
+impl ServiceOrder {
+    /// Saldo ainda devido pelo cliente nesta OS, em centavos.
+    pub fn balance_cents(&self) -> i64 {
+        (self.value_cents - self.paid_cents).max(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +145,9 @@ pub struct NewServiceOrder {
     pub reported_defect: String,
     pub service_done: String,
     pub value_cents: i64,
+    pub paid_cents: i64,
+    /// Aceita `DD/MM/AAAA` ou `AAAA-MM-DD`; gravado normalizado em ISO.
+    pub due_date: String,
     pub status: OrderStatus,
     pub notes: String,
 }
@@ -153,6 +170,8 @@ impl Default for NewServiceOrder {
             reported_defect: String::new(),
             service_done: String::new(),
             value_cents: 0,
+            paid_cents: 0,
+            due_date: String::new(),
             status: OrderStatus::Aberta,
             notes: String::new(),
         }
@@ -234,6 +253,26 @@ pub fn parse_database(text: &str) -> Database {
                     db.orders.push(order);
                 } else {
                     db.ignored_lines += 1;
+                }
+            }
+            Some("financeiro_os") => {
+                // Atualização append-only de pagamento/vencimento de uma OS
+                // já salva: a linha mais recente vale.
+                let number = fields.get("numero").and_then(|v| v.parse::<u64>().ok());
+                let paid = fields
+                    .get("valor_pago_centavos")
+                    .and_then(|v| v.parse::<i64>().ok());
+                let due = fields.get("data_vencimento").cloned().unwrap_or_default();
+                match (number, paid) {
+                    (Some(number), Some(paid)) if paid >= 0 && normalize_due_date(&due).is_ok() => {
+                        if let Some(order) = db.orders.iter_mut().find(|o| o.number == number) {
+                            order.paid_cents = paid.min(order.value_cents.max(0));
+                            order.due_date = normalize_due_date(&due).unwrap_or_default();
+                        } else {
+                            db.ignored_lines += 1;
+                        }
+                    }
+                    _ => db.ignored_lines += 1,
                 }
             }
             _ => db.ignored_lines += 1,
@@ -449,13 +488,66 @@ pub fn append_order(folder: &Path, new: NewServiceOrder) -> Result<ServiceOrder,
         reported_defect: new.reported_defect,
         service_done: new.service_done,
         value_cents: new.value_cents,
+        paid_cents: new.paid_cents,
+        due_date: new.due_date,
         status: new.status,
         notes: new.notes,
     };
     append_line(folder, &customer_to_json_line(&order.customer))?;
     append_line(folder, &device_to_json_line(&order.device))?;
     append_line(folder, &order_to_json_line(&order))?;
+    // Mantém a exportação financeira pronta para enviar ao celular. Falha
+    // aqui não desfaz a OS já salva; o botão Exportar finanças tenta de novo.
+    let _ = export_finance(folder, &order.created_at, date_part(&order.created_at));
     Ok(order)
+}
+
+/// Atualiza quanto já foi pago e o dia de cobrar de uma OS existente, sem
+/// reescrever o histórico (linha `financeiro_os` append-only), e regenera a
+/// exportação financeira. Devolve a OS já atualizada.
+pub fn update_order_finance(
+    folder: &Path,
+    number: u64,
+    paid_cents: i64,
+    due_date: &str,
+    updated_at: &str,
+) -> Result<ServiceOrder, String> {
+    if number == 0 {
+        return Err("Informe o número da OS.".into());
+    }
+    if paid_cents < 0 {
+        return Err("O valor pago não pode ser negativo.".into());
+    }
+    let due_date = normalize_due_date(due_date)?;
+    let db = load(folder).map_err(|e| e.to_string())?;
+    let order = db
+        .orders
+        .iter()
+        .find(|o| o.number == number)
+        .ok_or_else(|| format!("OS nº {number} não encontrada."))?;
+    if paid_cents > order.value_cents {
+        return Err(format!(
+            "O valor pago ({}) não pode passar do valor da OS ({}).",
+            format_money(paid_cents),
+            format_money(order.value_cents)
+        ));
+    }
+    append_line(
+        folder,
+        &format!(
+            "{{\"tipo\":\"financeiro_os\",\"numero\":{},\"valor_pago_centavos\":{},\"data_vencimento\":{},\"atualizado_em\":{}}}",
+            number,
+            paid_cents,
+            json_string(&due_date),
+            json_string(updated_at.trim()),
+        ),
+    )?;
+    let _ = export_finance(folder, updated_at, date_part(updated_at));
+    let db = load(folder).map_err(|e| e.to_string())?;
+    db.orders
+        .into_iter()
+        .find(|o| o.number == number)
+        .ok_or_else(|| format!("OS nº {number} não encontrada."))
 }
 
 fn validate(mut new: NewServiceOrder) -> Result<NewServiceOrder, String> {
@@ -485,6 +577,17 @@ fn validate(mut new: NewServiceOrder) -> Result<NewServiceOrder, String> {
     if new.value_cents < 0 {
         return Err("O valor não pode ser negativo.".into());
     }
+    if new.paid_cents < 0 {
+        return Err("O valor pago não pode ser negativo.".into());
+    }
+    if new.paid_cents > new.value_cents {
+        return Err(format!(
+            "O valor pago ({}) não pode passar do valor da OS ({}).",
+            format_money(new.paid_cents),
+            format_money(new.value_cents)
+        ));
+    }
+    new.due_date = normalize_due_date(&new.due_date)?;
     Ok(new)
 }
 
@@ -664,6 +767,199 @@ pub fn format_money(cents: i64) -> String {
     format!("R$ {},{:02}", cents / 100, (cents % 100).abs())
 }
 
+/// Normaliza o dia de cobrar: aceita vazio, `DD/MM/AAAA` e `AAAA-MM-DD`,
+/// devolvendo sempre `AAAA-MM-DD` (comparável como texto). Data inexistente
+/// (ex.: 31/02) é recusada.
+pub fn normalize_due_date(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let invalid =
+        || "Data de vencimento inválida. Use DD/MM/AAAA, por exemplo 20/12/2026.".to_string();
+    let parts: Vec<&str> = if text.contains('/') {
+        text.split('/').collect()
+    } else {
+        text.split('-').collect()
+    };
+    if parts.len() != 3 {
+        return Err(invalid());
+    }
+    let (day, month, year) = if text.contains('/') {
+        (parts[0], parts[1], parts[2])
+    } else {
+        (parts[2], parts[1], parts[0])
+    };
+    let parse = |s: &str, len: usize| -> Option<u32> {
+        if s.len() == len && s.chars().all(|c| c.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    // Dia/mês podem vir com um dígito (5/1/2027); o ano precisa dos 4.
+    let day = parse(day, day.len()).filter(|_| (1..=2).contains(&day.len()));
+    let month = parse(month, month.len()).filter(|_| (1..=2).contains(&month.len()));
+    let year = parse(year, 4);
+    let (Some(day), Some(month), Some(year)) = (day, month, year) else {
+        return Err(invalid());
+    };
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return Err(invalid());
+    }
+    Ok(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+// `%` em vez de `is_multiple_of`: a toolchain 1.77.2 do Windows 7 não tem.
+#[allow(clippy::manual_is_multiple_of)]
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// `AAAA-MM-DD` de um carimbo `AAAA-MM-DD HH:MM:SS`; vazio se não reconhecer.
+fn date_part(timestamp: &str) -> &str {
+    let date = timestamp.trim().get(..10).unwrap_or("");
+    if normalize_due_date(date).map(|d| d == date).unwrap_or(false) {
+        date
+    } else {
+        ""
+    }
+}
+
+/// Situação financeira derivada do saldo e do vencimento em relação a hoje
+/// (`AAAA-MM-DD`): quitado, vencido, parcial ou pendente.
+pub fn finance_status(order: &ServiceOrder, today: &str) -> &'static str {
+    if order.balance_cents() <= 0 {
+        "quitado"
+    } else if !order.due_date.is_empty() && !today.is_empty() && order.due_date.as_str() < today {
+        "vencido"
+    } else if order.paid_cents > 0 {
+        "parcial"
+    } else {
+        "pendente"
+    }
+}
+
+pub fn finance_export_path(folder: &Path) -> PathBuf {
+    folder.join(FINANCE_EXPORT_FILE_NAME)
+}
+
+/// Gera `financas_reprint.json` (schema `reprint-financas/v1`) com todas as
+/// OS: cliente, telefone, serviço, valor, pago, saldo, vencimento e situação,
+/// mais o resumo a receber/vencido. É o arquivo que alimenta o espaço de
+/// finanças no celular. Não leva número de série nem observações. A gravação
+/// é atômica (temporário + rename + sync).
+pub fn export_finance(folder: &Path, generated_at: &str, today: &str) -> std::io::Result<PathBuf> {
+    let db = load(folder)?;
+    let text = finance_export_json(&db.orders, generated_at, today);
+    std::fs::create_dir_all(folder)?;
+    let path = finance_export_path(folder);
+    let tmp = folder.join("financas_reprint.json.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+pub fn finance_export_json(orders: &[ServiceOrder], generated_at: &str, today: &str) -> String {
+    let total: i64 = orders.iter().map(|o| o.value_cents).sum();
+    let received: i64 = orders.iter().map(|o| o.paid_cents).sum();
+    let receivable: i64 = orders.iter().map(|o| o.balance_cents()).sum();
+    let overdue: i64 = orders
+        .iter()
+        .filter(|o| finance_status(o, today) == "vencido")
+        .map(|o| o.balance_cents())
+        .sum();
+    let open_charges = orders.iter().filter(|o| o.balance_cents() > 0).count();
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"schema\": \"reprint-financas/v1\",\n");
+    out.push_str(&format!(
+        "  \"gerado_em\": {},\n",
+        json_string(generated_at.trim())
+    ));
+    out.push_str("  \"origem\": \"Reprint OS\",\n");
+    out.push_str("  \"resumo\": {\n");
+    out.push_str(&format!("    \"total_centavos\": {total},\n"));
+    out.push_str(&format!("    \"recebido_centavos\": {received},\n"));
+    out.push_str(&format!("    \"a_receber_centavos\": {receivable},\n"));
+    out.push_str(&format!("    \"vencido_centavos\": {overdue},\n"));
+    out.push_str(&format!("    \"cobrancas_abertas\": {open_charges}\n"));
+    out.push_str("  },\n  \"ordens\": [");
+    for (i, order) in orders.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let device = if order.device.description.is_empty() {
+            order.printer.model.clone()
+        } else {
+            order.device.description.clone()
+        };
+        out.push_str("\n    {\n");
+        out.push_str(&format!("      \"numero\": {},\n", order.number));
+        out.push_str(&format!(
+            "      \"data\": {},\n",
+            json_string(&order.created_at)
+        ));
+        out.push_str(&format!(
+            "      \"cliente\": {},\n",
+            json_string(&order.customer.name)
+        ));
+        out.push_str(&format!(
+            "      \"telefone\": {},\n",
+            json_string(&order.customer.phone)
+        ));
+        out.push_str(&format!(
+            "      \"dispositivo_tipo\": {},\n",
+            json_string(order.device.kind.as_str())
+        ));
+        out.push_str(&format!(
+            "      \"dispositivo\": {},\n",
+            json_string(&device)
+        ));
+        out.push_str(&format!(
+            "      \"servico\": {},\n",
+            json_string(&order.service_done)
+        ));
+        out.push_str(&format!(
+            "      \"status_os\": {},\n",
+            json_string(order.status.as_str())
+        ));
+        out.push_str(&format!(
+            "      \"valor_centavos\": {},\n",
+            order.value_cents
+        ));
+        out.push_str(&format!("      \"pago_centavos\": {},\n", order.paid_cents));
+        out.push_str(&format!(
+            "      \"saldo_centavos\": {},\n",
+            order.balance_cents()
+        ));
+        out.push_str(&format!(
+            "      \"vencimento\": {},\n",
+            json_string(&order.due_date)
+        ));
+        out.push_str(&format!(
+            "      \"situacao_financeira\": {}\n",
+            json_string(finance_status(order, today))
+        ));
+        out.push_str("    }");
+    }
+    if !orders.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
 pub fn format_order(order: &ServiceOrder) -> String {
     let mut lines = vec![
         format!(
@@ -709,6 +1005,28 @@ pub fn format_order(order: &ServiceOrder) -> String {
         lines.push(format!("Serviço: {}", order.service_done));
     }
     lines.push(format!("Valor: {}", format_money(order.value_cents)));
+    if order.value_cents > 0 || order.paid_cents > 0 || !order.due_date.is_empty() {
+        let mut finance = format!(
+            "Pago: {} — saldo: {}",
+            format_money(order.paid_cents),
+            format_money(order.balance_cents())
+        );
+        if !order.due_date.is_empty() {
+            // Exibe DD/MM/AAAA; o banco guarda AAAA-MM-DD.
+            let d = &order.due_date;
+            if d.len() == 10 {
+                finance.push_str(&format!(
+                    " — cobrar em {}/{}/{}",
+                    &d[8..10],
+                    &d[5..7],
+                    &d[0..4]
+                ));
+            } else {
+                finance.push_str(&format!(" — cobrar em {d}"));
+            }
+        }
+        lines.push(finance);
+    }
     if !order.notes.is_empty() {
         lines.push(format!("Obs.: {}", order.notes));
     }
@@ -739,6 +1057,8 @@ pub struct OsDraft {
     pub defect: String,
     pub service: String,
     pub value: String,
+    pub paid: String,
+    pub due_date: String,
     pub status: OrderStatus,
     pub notes: String,
     pub search: String,
@@ -755,6 +1075,8 @@ impl OsDraft {
             &self.defect,
             &self.service,
             &self.value,
+            &self.paid,
+            &self.due_date,
             &self.notes,
             &self.search,
         ]
@@ -772,7 +1094,7 @@ pub fn draft_path(folder: &Path) -> PathBuf {
 pub fn save_draft(folder: &Path, draft: &OsDraft) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
     let line = format!(
-        "{{\"tipo\":\"rascunho_os\",\"cliente_nome\":{},\"cliente_telefone\":{},\"dispositivo_tipo\":{},\"dispositivo_codigo\":{},\"dispositivo_serial\":{},\"dispositivo_descricao\":{},\"defeito\":{},\"servico\":{},\"valor\":{},\"status\":{},\"observacoes\":{},\"busca\":{}}}",
+        "{{\"tipo\":\"rascunho_os\",\"cliente_nome\":{},\"cliente_telefone\":{},\"dispositivo_tipo\":{},\"dispositivo_codigo\":{},\"dispositivo_serial\":{},\"dispositivo_descricao\":{},\"defeito\":{},\"servico\":{},\"valor\":{},\"valor_pago\":{},\"data_vencimento\":{},\"status\":{},\"observacoes\":{},\"busca\":{}}}",
         json_string(&draft.customer),
         json_string(&draft.phone),
         json_string(draft.kind.as_str()),
@@ -782,6 +1104,8 @@ pub fn save_draft(folder: &Path, draft: &OsDraft) -> std::io::Result<()> {
         json_string(&draft.defect),
         json_string(&draft.service),
         json_string(&draft.value),
+        json_string(&draft.paid),
+        json_string(&draft.due_date),
         json_string(draft.status.as_str()),
         json_string(&draft.notes),
         json_string(&draft.search),
@@ -815,6 +1139,8 @@ pub fn take_draft(folder: &Path) -> Option<OsDraft> {
         defect: get("defeito"),
         service: get("servico"),
         value: get("valor"),
+        paid: get("valor_pago"),
+        due_date: get("data_vencimento"),
         status: OrderStatus::parse(&get("status")),
         notes: get("observacoes"),
         search: get("busca"),
@@ -849,7 +1175,7 @@ pub fn device_to_json_line(device: &Device) -> String {
 
 pub fn order_to_json_line(order: &ServiceOrder) -> String {
     format!(
-        "{{\"tipo\":\"os\",\"numero\":{},\"data\":{},\"cliente_nome\":{},\"cliente_telefone\":{},\"impressora_serial\":{},\"impressora_modelo\":{},\"dispositivo_codigo\":{},\"dispositivo_tipo\":{},\"dispositivo_serial\":{},\"dispositivo_descricao\":{},\"defeito\":{},\"servico\":{},\"valor_centavos\":{},\"status\":{},\"observacoes\":{}}}",
+        "{{\"tipo\":\"os\",\"numero\":{},\"data\":{},\"cliente_nome\":{},\"cliente_telefone\":{},\"impressora_serial\":{},\"impressora_modelo\":{},\"dispositivo_codigo\":{},\"dispositivo_tipo\":{},\"dispositivo_serial\":{},\"dispositivo_descricao\":{},\"defeito\":{},\"servico\":{},\"valor_centavos\":{},\"valor_pago_centavos\":{},\"data_vencimento\":{},\"status\":{},\"observacoes\":{}}}",
         order.number,
         json_string(&order.created_at),
         json_string(&order.customer.name),
@@ -863,6 +1189,8 @@ pub fn order_to_json_line(order: &ServiceOrder) -> String {
         json_string(&order.reported_defect),
         json_string(&order.service_done),
         order.value_cents,
+        order.paid_cents,
+        json_string(&order.due_date),
         json_string(order.status.as_str()),
         json_string(&order.notes),
     )
@@ -946,6 +1274,15 @@ fn parse_order_fields(fields: &HashMap<String, String>) -> Option<ServiceOrder> 
             .get("valor_centavos")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
+        // OS antigas, sem os campos financeiros, entram como nada pago.
+        paid_cents: fields
+            .get("valor_pago_centavos")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        due_date: fields
+            .get("data_vencimento")
+            .and_then(|v| normalize_due_date(v).ok())
+            .unwrap_or_default(),
         status: OrderStatus::parse(fields.get("status").map(String::as_str).unwrap_or("")),
         notes: fields.get("observacoes").cloned().unwrap_or_default(),
     })

@@ -194,6 +194,8 @@ const ID_OS_CLEAR: i32 = 404;
 const ID_OS_SEARCH: i32 = 405;
 const ID_OS_HISTORY: i32 = 406;
 const ID_OS_LIST: i32 = 407;
+const ID_OS_EXPORT_FINANCE: i32 = 408;
+const ID_OS_UPDATE_FINANCE: i32 = 409;
 const ID_NOTIFY_TOGGLE: i32 = 311;
 const ID_NOTIFY_TEST: i32 = 312;
 const ID_NOTIFY_SAVE: i32 = 313;
@@ -882,6 +884,8 @@ struct Controls {
     os_defect: Hwnd,
     os_service: Hwnd,
     os_value: Hwnd,
+    os_paid: Hwnd,
+    os_due_date: Hwnd,
     os_status: Hwnd,
     os_notes: Hwnd,
     os_save: Hwnd,
@@ -894,6 +898,11 @@ struct Controls {
     os_results: Hwnd,
     os_history: Hwnd,
     os_list: Hwnd,
+    os_finance_number: Hwnd,
+    os_finance_paid: Hwnd,
+    os_finance_due: Hwnd,
+    os_finance_update: Hwnd,
+    os_export_finance: Hwnd,
     log: Hwnd,
     pads_group: Vec<Hwnd>,
     head_group: Vec<Hwnd>,
@@ -1582,35 +1591,35 @@ impl App {
         ];
 
         // Aba OS (ordens de serviço) — banco local privado, sem nuvem.
-        self.c.os_customer_label = mk("STATIC", "Nome do cliente:", SS_LEFT, 24, 336, 118, 22, 0);
+        self.c.os_customer_label = mk("STATIC", "Nome do cliente:", SS_LEFT, 24, 334, 118, 22, 0);
         self.c.os_customer = mk(
             "EDIT",
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             146,
-            332,
+            330,
             308,
             28,
             0,
         );
-        let lbl_os_phone = mk("STATIC", "Telefone:", SS_LEFT, 24, 368, 118, 22, 0);
+        let lbl_os_phone = mk("STATIC", "Telefone:", SS_LEFT, 24, 364, 118, 22, 0);
         self.c.os_phone = mk(
             "EDIT",
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             146,
-            364,
+            360,
             308,
             26,
             0,
         );
-        let lbl_os_kind = mk("STATIC", "Dispositivo:", SS_LEFT, 24, 400, 118, 22, 0);
+        let lbl_os_kind = mk("STATIC", "Dispositivo:", SS_LEFT, 24, 394, 118, 22, 0);
         self.c.os_kind = mk(
             "COMBOBOX",
             "",
             CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
             146,
-            396,
+            390,
             140,
             120,
             0,
@@ -1624,62 +1633,62 @@ impl App {
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             292,
-            396,
+            390,
             162,
             26,
             0,
         );
-        let lbl_os_serial = mk("STATIC", "Nº de série:", SS_LEFT, 24, 432, 118, 22, 0);
+        let lbl_os_serial = mk("STATIC", "Nº de série:", SS_LEFT, 24, 424, 118, 22, 0);
         self.c.os_serial = mk(
             "EDIT",
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             146,
-            428,
+            420,
             308,
             26,
             0,
         );
-        let lbl_os_desc = mk("STATIC", "Modelo/descrição:", SS_LEFT, 24, 464, 118, 22, 0);
+        let lbl_os_desc = mk("STATIC", "Modelo/descrição:", SS_LEFT, 24, 454, 118, 22, 0);
         self.c.os_description = mk(
             "EDIT",
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             146,
-            460,
+            450,
             308,
             26,
             0,
         );
-        let lbl_os_defect = mk("STATIC", "Defeito relatado:", SS_LEFT, 24, 496, 118, 22, 0);
+        let lbl_os_defect = mk("STATIC", "Defeito relatado:", SS_LEFT, 24, 484, 118, 22, 0);
         self.c.os_defect = mk(
             "EDIT",
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             146,
-            492,
+            480,
             308,
             26,
             0,
         );
-        let lbl_os_service = mk("STATIC", "Serviço feito:", SS_LEFT, 24, 528, 118, 22, 0);
+        let lbl_os_service = mk("STATIC", "Serviço feito:", SS_LEFT, 24, 514, 118, 22, 0);
         self.c.os_service = mk(
             "EDIT",
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             146,
-            524,
+            510,
             308,
             26,
             0,
         );
-        let lbl_os_value = mk("STATIC", "Valor / status:", SS_LEFT, 24, 560, 118, 22, 0);
+        let lbl_os_value = mk("STATIC", "Valor / status:", SS_LEFT, 24, 544, 118, 22, 0);
         self.c.os_value = mk(
             "EDIT",
             "",
             ES_LEFT | WS_BORDER | WS_TABSTOP,
             146,
-            556,
+            540,
             120,
             26,
             0,
@@ -1689,7 +1698,7 @@ impl App {
             "",
             CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
             272,
-            556,
+            540,
             182,
             120,
             0,
@@ -1698,15 +1707,36 @@ impl App {
             combo_add(self.c.os_status, label);
         }
         combo_set_sel(self.c.os_status, 0);
-        let lbl_os_notes = mk("STATIC", "Observações:", SS_LEFT, 24, 592, 118, 22, 0);
+        let lbl_os_paid = mk("STATIC", "Pago / cobrar em:", SS_LEFT, 24, 574, 118, 22, 0);
+        self.c.os_paid = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            146,
+            570,
+            120,
+            26,
+            0,
+        );
+        self.c.os_due_date = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            272,
+            570,
+            182,
+            26,
+            0,
+        );
+        let lbl_os_notes = mk("STATIC", "Observações:", SS_LEFT, 24, 604, 118, 22, 0);
         self.c.os_notes = mk(
             "EDIT",
             "",
             ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
             146,
-            588,
+            600,
             308,
-            36,
+            28,
             0,
         );
         self.c.os_save = mk(
@@ -1792,6 +1822,70 @@ impl App {
             32,
             ID_OS_LIST,
         );
+        // Linha financeira: atualizar cobrança de OS salva + exportar arquivo
+        // para o espaço de finanças no celular.
+        let lbl_os_finance = mk(
+            "STATIC",
+            "Atualizar cobrança:",
+            SS_LEFT,
+            24,
+            672,
+            128,
+            22,
+            0,
+        );
+        self.c.os_finance_number = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            156,
+            668,
+            60,
+            26,
+            0,
+        );
+        let lbl_os_finance_paid = mk("STATIC", "Pago:", SS_LEFT, 224, 672, 42, 22, 0);
+        self.c.os_finance_paid = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            270,
+            668,
+            100,
+            26,
+            0,
+        );
+        let lbl_os_finance_due = mk("STATIC", "Cobrar em:", SS_LEFT, 378, 672, 76, 22, 0);
+        self.c.os_finance_due = mk(
+            "EDIT",
+            "",
+            ES_LEFT | WS_BORDER | WS_TABSTOP,
+            458,
+            668,
+            110,
+            26,
+            0,
+        );
+        self.c.os_finance_update = mk(
+            "BUTTON",
+            "Atualizar cobrança",
+            BS_OWNERDRAW | WS_TABSTOP,
+            576,
+            668,
+            150,
+            28,
+            ID_OS_UPDATE_FINANCE,
+        );
+        self.c.os_export_finance = mk(
+            "BUTTON",
+            "Exportar finanças",
+            BS_OWNERDRAW | WS_TABSTOP,
+            734,
+            668,
+            218,
+            28,
+            ID_OS_EXPORT_FINANCE,
+        );
         self.c.os_group = vec![
             self.c.os_customer_label,
             self.c.os_customer,
@@ -1811,6 +1905,9 @@ impl App {
             lbl_os_value,
             self.c.os_value,
             self.c.os_status,
+            lbl_os_paid,
+            self.c.os_paid,
+            self.c.os_due_date,
             lbl_os_notes,
             self.c.os_notes,
             self.c.os_save,
@@ -1824,6 +1921,14 @@ impl App {
             self.c.os_results,
             self.c.os_history,
             self.c.os_list,
+            lbl_os_finance,
+            self.c.os_finance_number,
+            lbl_os_finance_paid,
+            self.c.os_finance_paid,
+            lbl_os_finance_due,
+            self.c.os_finance_due,
+            self.c.os_finance_update,
+            self.c.os_export_finance,
         ];
 
         // Aba Registro
@@ -1865,6 +1970,7 @@ impl App {
             self.c.os_save,
             self.c.os_register,
             self.c.os_search,
+            self.c.os_finance_update,
             self.c.notify_save,
         ];
         self.header_buttons = vec![self.c.help, self.c.about];
@@ -1895,6 +2001,8 @@ impl App {
             self.c.os_search,
             self.c.os_history,
             self.c.os_list,
+            self.c.os_finance_update,
+            self.c.os_export_finance,
         ] {
             unsafe { SendMessageW(hwnd, WM_SETFONT, button_font as Wparam, 1) };
             subclass_button(hwnd);
@@ -1918,8 +2026,13 @@ impl App {
             self.c.os_defect,
             self.c.os_service,
             self.c.os_value,
+            self.c.os_paid,
+            self.c.os_due_date,
             self.c.os_notes,
             self.c.os_search_text,
+            self.c.os_finance_number,
+            self.c.os_finance_paid,
+            self.c.os_finance_due,
             self.c.os_results,
             self.c.log,
         ] {
@@ -1998,6 +2111,8 @@ impl App {
                 set_text(self.c.os_defect, &draft.defect);
                 set_text(self.c.os_service, &draft.service);
                 set_text(self.c.os_value, &draft.value);
+                set_text(self.c.os_paid, &draft.paid);
+                set_text(self.c.os_due_date, &draft.due_date);
                 combo_set_sel(
                     self.c.os_status,
                     match draft.status {
@@ -2305,6 +2420,8 @@ impl App {
             self.c.os_defect,
             self.c.os_service,
             self.c.os_value,
+            self.c.os_paid,
+            self.c.os_due_date,
             self.c.os_status,
             self.c.os_notes,
             self.c.os_save,
@@ -2314,6 +2431,11 @@ impl App {
             self.c.os_search,
             self.c.os_history,
             self.c.os_list,
+            self.c.os_finance_number,
+            self.c.os_finance_paid,
+            self.c.os_finance_due,
+            self.c.os_finance_update,
+            self.c.os_export_finance,
         ] {
             enable(hwnd, !busy);
         }
@@ -2657,6 +2779,13 @@ impl App {
                 return;
             }
         };
+        let paid = match os_store::parse_money_cents(&get_text(self.c.os_paid)) {
+            Ok(paid) => paid,
+            Err(e) => {
+                msgbox(self.hwnd, &e, "OS", MB_OK | MB_ICONWARNING);
+                return;
+            }
+        };
         let serial = get_text(self.c.os_serial);
         let description = get_text(self.c.os_description);
         let result = os_store::append_order(
@@ -2674,6 +2803,8 @@ impl App {
                 reported_defect: get_text(self.c.os_defect),
                 service_done: get_text(self.c.os_service),
                 value_cents: value,
+                paid_cents: paid,
+                due_date: get_text(self.c.os_due_date),
                 status: self.selected_os_status(),
                 notes: get_text(self.c.os_notes),
             },
@@ -2697,6 +2828,8 @@ impl App {
                 set_text(self.c.os_defect, "");
                 set_text(self.c.os_service, "");
                 set_text(self.c.os_value, "");
+                set_text(self.c.os_paid, "");
+                set_text(self.c.os_due_date, "");
                 set_text(self.c.os_notes, "");
                 self.os_history();
             }
@@ -2705,6 +2838,91 @@ impl App {
             }
         }
         self.refresh_os_panel();
+    }
+
+    fn os_update_finance(&mut self) {
+        let number: u64 = match get_text(self.c.os_finance_number).trim().parse() {
+            Ok(number) if number > 0 => number,
+            _ => {
+                msgbox(
+                    self.hwnd,
+                    "Informe o número da OS que você quer atualizar.",
+                    "Finanças",
+                    MB_OK | MB_ICONWARNING,
+                );
+                return;
+            }
+        };
+        let paid = match os_store::parse_money_cents(&get_text(self.c.os_finance_paid)) {
+            Ok(paid) => paid,
+            Err(e) => {
+                msgbox(self.hwnd, &e, "Finanças", MB_OK | MB_ICONWARNING);
+                return;
+            }
+        };
+        match os_store::update_order_finance(
+            &data_folder(),
+            number,
+            paid,
+            &get_text(self.c.os_finance_due),
+            &self.os_today_text(),
+        ) {
+            Ok(order) => {
+                self.log(&format!(
+                    "Cobrança da OS nº {} atualizada; finanças exportadas.",
+                    order.number
+                ));
+                msgbox(
+                    self.hwnd,
+                    &format!(
+                        "OS nº {} atualizada.\nPago: {} — saldo: {}{}",
+                        order.number,
+                        os_store::format_money(order.paid_cents),
+                        os_store::format_money(order.balance_cents()),
+                        if order.due_date.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nCobrar em {}", order.due_date)
+                        }
+                    ),
+                    "Finanças",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                set_text(self.c.os_search_text, &order.number.to_string());
+                self.os_search();
+            }
+            Err(e) => {
+                msgbox(self.hwnd, &e, "Finanças", MB_OK | MB_ICONWARNING);
+            }
+        }
+        self.refresh_os_panel();
+    }
+
+    fn os_export_finance(&mut self) {
+        let p = now_parts();
+        let today = format!("{:04}-{:02}-{:02}", p.year, p.month, p.day);
+        match os_store::export_finance(&data_folder(), &self.os_today_text(), &today) {
+            Ok(path) => {
+                self.log("Finanças exportadas para o arquivo privado local.");
+                msgbox(
+                    self.hwnd,
+                    &format!(
+                        "Arquivo gerado:\n{}\n\nEnvie esse arquivo para o Muzi pelo WhatsApp ou pelo Muse para atualizar o espaço de finanças no celular. Ele tem dados de clientes: não publique no GitHub.",
+                        path.display()
+                    ),
+                    "Exportar finanças",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            Err(e) => {
+                msgbox(
+                    self.hwnd,
+                    &format!("Não consegui exportar as finanças: {e}"),
+                    "Exportar finanças",
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
     }
 
     fn os_clear(&mut self) {
@@ -2717,8 +2935,13 @@ impl App {
             self.c.os_defect,
             self.c.os_service,
             self.c.os_value,
+            self.c.os_paid,
+            self.c.os_due_date,
             self.c.os_notes,
             self.c.os_search_text,
+            self.c.os_finance_number,
+            self.c.os_finance_paid,
+            self.c.os_finance_due,
         ] {
             set_text(hwnd, "");
         }
@@ -3129,6 +3352,8 @@ impl App {
             defect: get_text(self.c.os_defect),
             service: get_text(self.c.os_service),
             value: get_text(self.c.os_value),
+            paid: get_text(self.c.os_paid),
+            due_date: get_text(self.c.os_due_date),
             status: self.selected_os_status(),
             notes: get_text(self.c.os_notes),
             search: get_text(self.c.os_search_text),
@@ -3552,6 +3777,8 @@ impl App {
             ID_OS_SEARCH => self.os_search(),
             ID_OS_HISTORY => self.os_history(),
             ID_OS_LIST => self.os_list_all(),
+            ID_OS_UPDATE_FINANCE => self.os_update_finance(),
+            ID_OS_EXPORT_FINANCE => self.os_export_finance(),
             ID_NOTIFY_TOGGLE => {
                 let enabled = checked(self.c.notify_toggle);
                 match self.save_notify_from_fields() {
@@ -3624,7 +3851,7 @@ impl App {
             ID_HELP => {
                 msgbox(
                     self.hwnd,
-                    "1. Escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nOS (ordens de serviço): ao selecionar uma impressora, o botão 'Cadastrar cliente/OS' preenche serial/modelo e, se o serial já for conhecido, mostra cliente, histórico e retornos. O banco fica só neste computador, em Documentos\\Reprint Reset. Computador/outro equipamento recebe código gerado único.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
+                    "1. Escolha USB ou Rede e clique em 'Procurar impressoras'.\n   • Rede: se a impressora não aparecer, digite o IP dela.\n   • Alguns modelos (ex.: L3250, L3260) só aceitam o reset por USB.\n\n2. Confira o modelo. Ele é preenchido automaticamente; você pode escolher outro da lista.\n\n3. Clique em '1) Ler contadores'. Confira a coluna Situação.\n\n4. Clique em '2) Zerar contadores'. Um backup é salvo antes; depois, desligue e ligue a impressora.\n\nCabeça de impressão (qualquer Epson, mesmo fora da base):\n   • 'Imprimir teste de bicos' imprime o padrão de verificação (precisa de papel).\n   • 'Limpar cabeça' faz uma limpeza na força e grupo escolhidos.\n   • 'Limpezas automáticas' repete a limpeza fraca com intervalo entre elas e pode imprimir o teste no final.\n\nOS (ordens de serviço): ao selecionar uma impressora, o botão 'Cadastrar cliente/OS' preenche serial/modelo e, se o serial já for conhecido, mostra cliente, histórico e retornos. O banco fica só neste computador, em Documentos\\Reprint Reset. Computador/outro equipamento recebe código gerado único. Em Pago/cobrar em você registra quanto o cliente já pagou e o dia de cobrar o saldo; Exportar finanças gera financas_reprint.json para enviar ao Muzi e atualizar o espaço de finanças no celular.\n\nDica: feche o 'EPSON Status Monitor' e não imprima nada durante o processo.",
                     "Como usar",
                     MB_OK | MB_ICONINFORMATION,
                 );

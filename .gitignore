@@ -23,4 +23,6 @@ notificacao.txt
 notificacao*.txt
 webhook*
 os_rascunho.json
+financas_reprint.json
+financas_reprint.json.tmp
 atualizacao_cache.txt

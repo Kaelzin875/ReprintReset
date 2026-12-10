@@ -67,7 +67,18 @@ Windows). Licença AGPL-3.0-or-later.
   dispositivos (impressora pelo serial; computador/outro por código gerado
   `DEV-000001` com contador persistente que nunca repete, associado ao
   cliente e à descrição), OS ligada a cliente+dispositivo com defeito,
-  serviço, valor, status e observações. Ao selecionar a impressora, o botão
+  serviço, valor, quanto já foi pago, dia de cobrar o saldo
+  (`Pago / cobrar em`, DD/MM/AAAA), status e observações. A cobrança de uma
+  OS já salva pode ser atualizada na própria aba OS (número + pago + data),
+  sem reescrever o histórico. Ao salvar/atualizar, o programa regenera
+  `Documentos\Reprint Reset\financas_reprint.json` (schema
+  `reprint-financas/v1`: cliente, telefone, serviço, valor, pago, saldo,
+  vencimento, situação quitado/parcial/pendente/vencido e resumo a
+  receber/vencido; sem número de série nem observações) — é esse arquivo
+  privado, também gerado pelo botão **Exportar finanças** ou pelo comando
+  `exportar-financas`, que alimenta o espaço de finanças no celular quando
+  enviado ao Muse/WhatsApp. Nunca publicar esse arquivo. Ao selecionar a
+  impressora, o botão
   Cadastrar cliente/OS preenche serial/modelo e, se o serial já for
   conhecido, mostra cliente, histórico e estatísticas de retorno (OS
   anteriores do cliente e do dispositivo). Busca por serial, código,
@@ -105,8 +116,10 @@ funções falham com erro de rede tratado, sem travar o programa.
 - Nem todo modelo informa o número de série por IEEE 1284/USB/SNMP; quando
   não informa, a tela mostra "não informado". A leitura pelo devnode pai USB
   ainda precisa de validação na L355/L455 reais.
-- O banco de OS é local e de um único computador (sem sincronização/nuvem);
-  faça backup da pasta `Documentos\Reprint Reset` para não perder o histórico.
+- O banco de OS é local e de um único computador (sem sincronização
+  automática/nuvem): a ponte com o celular é o arquivo exportado
+  `financas_reprint.json`, enviado manualmente ao Muse/WhatsApp. Faça backup
+  da pasta `Documentos\Reprint Reset` para não perder o histórico.
 
 ## Uso
 
