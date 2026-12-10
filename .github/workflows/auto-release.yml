@@ -1,5 +1,3 @@
-Cola isso no arquivo e confirma a criação:
-
 name: Release automática
 on:
   push:
