@@ -27,6 +27,83 @@ pub fn latest_release_api_url() -> String {
     format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest")
 }
 
+/// Identificação enviada em toda requisição HTTPS. A API do GitHub exige um
+/// User-Agent válido; sem ele (ou genérico demais) responde HTTP 403.
+pub const USER_AGENT: &str = concat!(
+    "ReprintOS/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/Kaelzin875/ReprintReset)"
+);
+
+/// Cabeçalhos HTTP (um por linha, terminados em CRLF) para o host dado.
+/// Na API do GitHub vão o Accept próprio e a versão da API; nos assets
+/// (download do exe/.sha256) e demais hosts, `Accept: */*`. O User-Agent
+/// explícito vai sempre, sem depender do parâmetro de sessão do WinHTTP.
+pub fn build_http_headers(host: &str, content_type: Option<&str>) -> String {
+    let mut headers = format!("User-Agent: {USER_AGENT}\r\n");
+    if host.eq_ignore_ascii_case("api.github.com") {
+        headers.push_str("Accept: application/vnd.github+json\r\n");
+        headers.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
+    } else {
+        headers.push_str("Accept: */*\r\n");
+    }
+    if let Some(content_type) = content_type {
+        headers.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    headers
+}
+
+/// Vale repetir a requisição na hora? Só falhas transitórias do servidor
+/// (5xx). 403/429 (limite de consultas) e demais 4xx não melhoram com
+/// repetição imediata — só pioram o limite; a próxima tentativa é no
+/// ciclo seguinte da verificação automática.
+pub fn http_status_retryable(status: u32) -> bool {
+    (500..600).contains(&status)
+}
+
+/// Mensagem clara para resposta HTTP de erro, sem expor corpo/URL.
+/// 403/429 do GitHub com sinal de limite de consultas (cabeçalho
+/// `x-ratelimit-remaining: 0`, `Retry-After` ou texto "rate limit" no
+/// corpo) vira aviso de espera, não de falta de internet.
+pub fn classify_http_error(
+    host: &str,
+    status: u32,
+    retry_after_secs: Option<u64>,
+    rate_limit_remaining: Option<&str>,
+    body: &str,
+) -> String {
+    let github = host.eq_ignore_ascii_case("api.github.com")
+        || host.eq_ignore_ascii_case("github.com")
+        || host.ends_with(".githubusercontent.com");
+    let rate_limited = status == 429
+        || (status == 403
+            && (retry_after_secs.is_some()
+                || rate_limit_remaining.map(str::trim) == Some("0")
+                || body.to_ascii_lowercase().contains("rate limit")));
+    if rate_limited {
+        let espera = match retry_after_secs {
+            Some(secs) if secs >= 120 => {
+                format!(" Tente de novo em cerca de {} minutos.", secs / 60)
+            }
+            Some(secs) if secs > 0 => format!(" Tente de novo em cerca de {secs} segundos."),
+            _ => " Tente de novo mais tarde.".to_string(),
+        };
+        let quem = if github { "O GitHub" } else { "O servidor" };
+        return format!(
+            "{quem} limitou temporariamente as consultas de atualização \
+             (HTTP {status}).{espera} O programa continua funcionando \
+             normalmente e tentará de novo sozinho."
+        );
+    }
+    if status == 403 && github {
+        return "O GitHub recusou a consulta de atualização (HTTP 403). \
+                Tente de novo mais tarde; o programa continua funcionando \
+                normalmente."
+            .to_string();
+    }
+    format!("servidor respondeu HTTP {status}")
+}
+
 /// Cliente HTTP mínimo (GET). No Windows usa WinHTTP; nos testes, um simulado.
 pub trait HttpClient {
     fn get(&mut self, url: &str) -> Result<Vec<u8>, String>;
@@ -454,15 +531,18 @@ impl HttpClient for SystemHttpClient {
         }
         #[cfg(not(windows))]
         {
+            let host = url
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("");
+            let mut args: Vec<String> = vec!["-fsSL".to_string()];
+            for header in build_http_headers(host, None).lines() {
+                args.push("-H".to_string());
+                args.push(header.to_string());
+            }
+            args.push(url.to_string());
             let out = std::process::Command::new("curl")
-                .args([
-                    "-fsSL",
-                    "-H",
-                    "User-Agent: ReprintResetRust",
-                    "-H",
-                    "Accept: application/vnd.github+json",
-                    url,
-                ])
+                .args(&args)
                 .output()
                 .map_err(|e| format!("curl indisponível: {e}"))?;
             if !out.status.success() {

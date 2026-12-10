@@ -12,6 +12,7 @@ const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const WINHTTP_QUERY_CUSTOM: u32 = 65_535;
 const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
 const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
 const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
@@ -100,16 +101,23 @@ pub fn request(
     content_type: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     // O download de asset do GitHub redireciona para outro host e às vezes a
-    // primeira resposta vem inválida (erro 12152); tenta de novo antes de desistir.
+    // primeira resposta vem inválida (erro 12152); tenta de novo antes de
+    // desistir. HTTP 403/429 (limite de consultas) não é repetido na hora:
+    // só pioraria o limite; a próxima tentativa é no ciclo seguinte.
     let mut last_err = String::new();
     for attempt in 0..3 {
         match request_once(method, url, body, content_type) {
             Ok(body) => return Ok(body),
             Err(e) => {
-                last_err = e;
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(800));
+                if e.final_message {
+                    return Err(e.message);
                 }
+                let retryable = e.retryable;
+                last_err = e.message;
+                if !retryable || attempt == 2 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(800));
             }
         }
     }
@@ -118,32 +126,53 @@ pub fn request(
     ))
 }
 
+struct RequestError {
+    message: String,
+    retryable: bool,
+    final_message: bool,
+}
+
+impl From<String> for RequestError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retryable: true,
+            final_message: false,
+        }
+    }
+}
+
 fn request_once(
     method: &str,
     url: &str,
     body: Option<&str>,
     content_type: Option<&str>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, RequestError> {
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| "atualização só aceita HTTPS".to_string())?;
+        .ok_or_else(|| RequestError::from("atualização só aceita HTTPS".to_string()))?;
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
     if host.is_empty() {
-        return Err("URL de atualização inválida".into());
+        return Err(RequestError::from(
+            "URL de atualização inválida".to_string(),
+        ));
     }
     unsafe {
         let session = OwnedHandle(WinHttpOpen(
-            wide("ReprintResetRust").as_ptr(),
+            wide(crate::update::USER_AGENT).as_ptr(),
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             std::ptr::null(),
             std::ptr::null(),
             0,
         ));
         if session.0.is_null() {
-            return Err(format!("WinHttpOpen falhou ({})", GetLastError()));
+            return Err(RequestError::from(format!(
+                "WinHttpOpen falhou ({})",
+                GetLastError()
+            )));
         }
         // No Windows 7 o WinHTTP não conhece TLS 1.3: pede só TLS 1.2
         // (exige as atualizações do sistema; sem elas, degrada com erro
@@ -161,7 +190,10 @@ fn request_once(
         WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000);
         let connect = OwnedHandle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0));
         if connect.0.is_null() {
-            return Err(format!("WinHttpConnect falhou ({})", GetLastError()));
+            return Err(RequestError::from(format!(
+                "WinHttpConnect falhou ({})",
+                GetLastError()
+            )));
         }
         let request = OwnedHandle(WinHttpOpenRequest(
             connect.0,
@@ -173,7 +205,10 @@ fn request_once(
             WINHTTP_FLAG_SECURE,
         ));
         if request.0.is_null() {
-            return Err(format!("WinHttpOpenRequest falhou ({})", GetLastError()));
+            return Err(RequestError::from(format!(
+                "WinHttpOpenRequest falhou ({})",
+                GetLastError()
+            )));
         }
         let redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
         WinHttpSetOption(
@@ -182,13 +217,9 @@ fn request_once(
             &redirect as *const u32 as *mut std::ffi::c_void,
             4,
         );
-        let headers = if host == "api.github.com" {
-            wide("Accept: application/vnd.github+json\r\n")
-        } else if let Some(content_type) = content_type {
-            wide(&format!("Accept: */*\r\nContent-Type: {content_type}\r\n"))
-        } else {
-            wide("Accept: */*\r\n")
-        };
+        // User-Agent explícito no cabeçalho (a API do GitHub exige e
+        // responde 403 sem ele), Accept próprio na API e */* nos assets.
+        let headers = wide(&crate::update::build_http_headers(host, content_type));
         let body_bytes = body.unwrap_or("").as_bytes();
         if WinHttpSendRequest(
             request.0,
@@ -204,13 +235,16 @@ fn request_once(
             0,
         ) == 0
         {
-            return Err(format!("WinHttpSendRequest falhou ({})", GetLastError()));
+            return Err(RequestError::from(format!(
+                "WinHttpSendRequest falhou ({})",
+                GetLastError()
+            )));
         }
         if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
-            return Err(format!(
+            return Err(RequestError::from(format!(
                 "WinHttpReceiveResponse falhou ({})",
                 GetLastError()
-            ));
+            )));
         }
         let mut status: u32 = 0;
         let mut status_len = 4u32;
@@ -223,26 +257,82 @@ fn request_once(
             std::ptr::null_mut(),
         ) == 0
         {
-            return Err(format!("WinHttpQueryHeaders falhou ({})", GetLastError()));
+            return Err(RequestError::from(format!(
+                "WinHttpQueryHeaders falhou ({})",
+                GetLastError()
+            )));
         }
         if !(200..300).contains(&status) {
-            return Err(format!("servidor respondeu HTTP {status}"));
+            // Lê um pedaço do corpo só para reconhecer limite de consultas
+            // do GitHub; o corpo nunca é mostrado ao usuário.
+            let retry_after = query_custom_header(request.0, "Retry-After")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let remaining = query_custom_header(request.0, "x-ratelimit-remaining");
+            let mut snippet = Vec::new();
+            let mut buf = [0u8; 4096];
+            while snippet.len() < 64 * 1024 {
+                let mut read: u32 = 0;
+                if WinHttpReadData(request.0, buf.as_mut_ptr(), buf.len() as u32, &mut read) == 0
+                    || read == 0
+                {
+                    break;
+                }
+                snippet.extend_from_slice(&buf[..read as usize]);
+            }
+            let message = crate::update::classify_http_error(
+                host,
+                status,
+                retry_after,
+                remaining.as_deref(),
+                &String::from_utf8_lossy(&snippet),
+            );
+            return Err(RequestError {
+                final_message: status == 403 || status == 429,
+                retryable: crate::update::http_status_retryable(status),
+                message,
+            });
         }
         let mut body = Vec::new();
         let mut buf = [0u8; 16384];
         loop {
             let mut read: u32 = 0;
             if WinHttpReadData(request.0, buf.as_mut_ptr(), buf.len() as u32, &mut read) == 0 {
-                return Err(format!("WinHttpReadData falhou ({})", GetLastError()));
+                return Err(RequestError::from(format!(
+                    "WinHttpReadData falhou ({})",
+                    GetLastError()
+                )));
             }
             if read == 0 {
                 break;
             }
             body.extend_from_slice(&buf[..read as usize]);
             if body.len() > 64 * 1024 * 1024 {
-                return Err("download grande demais; atualização cancelada".into());
+                return Err(RequestError::from(
+                    "download grande demais; atualização cancelada".to_string(),
+                ));
             }
         }
         Ok(body)
+    }
+}
+
+/// Lê um cabeçalho de resposta pelo nome (ex.: Retry-After), se existir.
+fn query_custom_header(request: Handle, name: &str) -> Option<String> {
+    unsafe {
+        let mut buffer = [0u16; 256];
+        let mut len = (buffer.len() * 2) as u32;
+        if WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CUSTOM,
+            wide(name).as_ptr(),
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return None;
+        }
+        let units = (len as usize / 2).min(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..units]))
     }
 }
