@@ -422,13 +422,13 @@ pub fn save_backup(
     ));
     text.push_str(&format!("# data={timestamp}\n"));
     text.push_str("# endereco=valor  (descricao)\n");
-    for c in cells.iter().filter(|c| c.current.is_some()) {
-        text.push_str(&format!(
-            "0x{:04X}=0x{:02X}  # {}\n",
-            c.addr,
-            c.current.unwrap(),
-            c.desc
-        ));
+    for c in cells {
+        if let Some(current) = c.current {
+            text.push_str(&format!(
+                "0x{:04X}=0x{:02X}  # {}\n",
+                c.addr, current, c.desc
+            ));
+        }
     }
     std::fs::write(&file, text)?;
     Ok(file)

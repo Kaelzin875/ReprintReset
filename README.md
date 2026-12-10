@@ -1,4 +1,4 @@
-# Reprint OS 2.1.2 (Rust)
+# Reprint OS 2.2.0 (Rust)
 
 Port da versão C# 1.1.1 para Rust. O núcleo usa só a biblioteca padrão; a
 interface gráfica padrão no Windows usa egui/eframe (dependência só do alvo
@@ -179,7 +179,11 @@ não mostra nada e tenta de novo no próximo ciclo. As consultas ao GitHub
 levam User-Agent próprio e o Accept da API (sem isso o GitHub responde
 HTTP 403); se o GitHub limitar temporariamente as consultas (403/429),
 o programa não repete na hora, avisa com clareza na consulta manual e
-tenta de novo no ciclo seguinte. O botão **Buscar
+tenta de novo no ciclo seguinte, com backoff progressivo em falhas
+seguidas (30 min, 1 h, 2 h... até 6 h) para não gastar o limite de
+consultas. A consulta usa requisição condicional (ETag/`If-None-Match`,
+cache local em `atualizacao_cache.txt`): sem release nova, o GitHub
+responde 304 sem corpo e nada é baixado de novo. O botão **Buscar
 atualização** continua disponível, assim como o comando manual
 `ReprintResetRust atualizar` (ou `atualizar --verificar` para só consultar).
 Releases são geradas automaticamente pelo GitHub Actions ao publicar uma

@@ -40,7 +40,21 @@ pub const USER_AGENT: &str = concat!(
 /// (download do exe/.sha256) e demais hosts, `Accept: */*`. O User-Agent
 /// explícito vai sempre, sem depender do parâmetro de sessão do WinHTTP.
 pub fn build_http_headers(host: &str, content_type: Option<&str>) -> String {
+    build_http_headers_conditional(host, content_type, None)
+}
+
+/// Como [`build_http_headers`], com `If-None-Match` quando há ETag guardado:
+/// o GitHub responde 304 sem corpo se a release não mudou, economizando
+/// banda e limite de consultas na verificação a cada 15 minutos.
+pub fn build_http_headers_conditional(
+    host: &str,
+    content_type: Option<&str>,
+    etag: Option<&str>,
+) -> String {
     let mut headers = format!("User-Agent: {USER_AGENT}\r\n");
+    if let Some(etag) = etag.filter(|e| !e.trim().is_empty()) {
+        headers.push_str(&format!("If-None-Match: {}\r\n", etag.trim()));
+    }
     if host.eq_ignore_ascii_case("api.github.com") {
         headers.push_str("Accept: application/vnd.github+json\r\n");
         headers.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
@@ -104,9 +118,27 @@ pub fn classify_http_error(
     format!("servidor respondeu HTTP {status}")
 }
 
+/// Resposta de GET condicional: status (200/304), ETag devolvido e corpo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u32,
+    pub etag: Option<String>,
+    pub body: Vec<u8>,
+}
+
 /// Cliente HTTP mínimo (GET). No Windows usa WinHTTP; nos testes, um simulado.
 pub trait HttpClient {
     fn get(&mut self, url: &str) -> Result<Vec<u8>, String>;
+
+    /// GET com `If-None-Match`. A implementação padrão ignora o ETag e faz
+    /// GET comum; o cliente real devolve 304 sem corpo quando nada mudou.
+    fn get_conditional(&mut self, url: &str, _etag: Option<&str>) -> Result<HttpResponse, String> {
+        Ok(HttpResponse {
+            status: 200,
+            etag: None,
+            body: self.get(url)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +291,77 @@ pub fn check_latest(
     }
 }
 
+/// Cache da última resposta da API de releases (ETag + corpo), para a
+/// verificação periódica usar requisição condicional e não baixar de novo
+/// o mesmo JSON a cada 15 minutos. Pode ser guardado em arquivo local
+/// (só contém dados públicos da release) e reaproveitado ao reabrir.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseCache {
+    pub etag: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl ReleaseCache {
+    /// Serializa como: primeira linha o ETag (ou vazia), resto o corpo.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.etag.clone().unwrap_or_default().into_bytes();
+        out.push(b'\n');
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        let split = data.iter().position(|&b| b == b'\n')?;
+        let etag = String::from_utf8_lossy(&data[..split]).trim().to_string();
+        let body = data[split + 1..].to_vec();
+        if body.is_empty() {
+            return None;
+        }
+        Some(Self {
+            etag: if etag.is_empty() { None } else { Some(etag) },
+            body,
+        })
+    }
+}
+
+/// Como [`check_latest`], mas com cache condicional: envia o ETag guardado;
+/// em 304 reaproveita o corpo anterior sem baixar nada. O cache é atualizado
+/// em 200. Se o 304 vier sem corpo guardado, refaz a consulta completa.
+pub fn check_latest_cached(
+    client: &mut dyn HttpClient,
+    api_url: &str,
+    current: &Version,
+    cache: &mut ReleaseCache,
+) -> Result<Option<Release>, String> {
+    let response = client.get_conditional(api_url, cache.etag.as_deref())?;
+    let body = if response.status == 304 {
+        if cache.body.is_empty() {
+            // 304 sem nada guardado não serve: consulta completa uma vez.
+            let full = client.get_conditional(api_url, None)?;
+            if full.status == 304 {
+                return Err("resposta do GitHub sem release válida".to_string());
+            }
+            cache.etag = full.etag;
+            cache.body = full.body;
+            cache.body.clone()
+        } else {
+            cache.body.clone()
+        }
+    } else {
+        cache.etag = response.etag;
+        cache.body = response.body;
+        cache.body.clone()
+    };
+    let text = String::from_utf8_lossy(&body);
+    let release = parse_release_json(&text)
+        .ok_or_else(|| "resposta do GitHub sem release válida".to_string())?;
+    if release.version > *current {
+        Ok(Some(release))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Intervalo da verificação automática enquanto o programa fica aberto.
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 15 * 60;
 
@@ -275,7 +378,12 @@ pub struct AutoUpdateSchedule {
     last_started_secs: Option<u64>,
     checking: bool,
     installed_tag: Option<String>,
+    consecutive_failures: u32,
+    next_check_secs: Option<u64>,
 }
+
+/// Teto do backoff após falhas seguidas de verificação (6 horas).
+pub const AUTO_CHECK_MAX_BACKOFF_SECS: u64 = 6 * 60 * 60;
 
 impl AutoUpdateSchedule {
     pub fn new() -> Self {
@@ -287,9 +395,9 @@ impl AutoUpdateSchedule {
         if self.checking {
             return false;
         }
-        match self.last_started_secs {
-            None => true,
-            Some(last) => now_secs >= last.saturating_add(AUTO_CHECK_INTERVAL_SECS),
+        match self.next_check_secs {
+            None => self.last_started_secs.is_none(),
+            Some(next) => now_secs >= next,
         }
     }
 
@@ -306,11 +414,37 @@ impl AutoUpdateSchedule {
         }
         self.checking = true;
         self.last_started_secs = Some(now_secs);
+        self.next_check_secs = Some(now_secs.saturating_add(AUTO_CHECK_INTERVAL_SECS));
         true
     }
 
     pub fn finish_check(&mut self) {
         self.checking = false;
+    }
+
+    /// Termina a verificação registrando o resultado para o backoff:
+    /// sucesso volta ao intervalo normal de 15 minutos; falha seguida
+    /// dobra o intervalo (30 min, 1 h, 2 h...) até o teto de 6 horas,
+    /// para não martelar o GitHub nem gastar o limite de consultas
+    /// durante a noite sem internet. Verificação manual continua
+    /// possível a qualquer momento pelo botão.
+    pub fn finish_check_result(&mut self, now_secs: u64, success: bool) {
+        self.checking = false;
+        if success {
+            self.consecutive_failures = 0;
+            self.next_check_secs = Some(now_secs.saturating_add(AUTO_CHECK_INTERVAL_SECS));
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            let shift = (self.consecutive_failures - 1).min(10);
+            let interval = AUTO_CHECK_INTERVAL_SECS
+                .saturating_mul(1u64 << shift)
+                .min(AUTO_CHECK_MAX_BACKOFF_SECS);
+            self.next_check_secs = Some(now_secs.saturating_add(interval));
+        }
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
     }
 
     /// Registra a versão instalada automaticamente nesta sessão, para não
@@ -531,12 +665,29 @@ impl HttpClient for SystemHttpClient {
         }
         #[cfg(not(windows))]
         {
+            Ok(self.get_conditional(url, None)?.body)
+        }
+    }
+
+    fn get_conditional(&mut self, url: &str, etag: Option<&str>) -> Result<HttpResponse, String> {
+        #[cfg(windows)]
+        {
+            crate::windows_http::get_conditional(url, etag)
+        }
+        #[cfg(not(windows))]
+        {
             let host = url
                 .strip_prefix("https://")
                 .and_then(|rest| rest.split('/').next())
                 .unwrap_or("");
-            let mut args: Vec<String> = vec!["-fsSL".to_string()];
-            for header in build_http_headers(host, None).lines() {
+            let mut args: Vec<String> = vec![
+                "-sSL".to_string(),
+                "-D".to_string(),
+                "-".to_string(),
+                "-w".to_string(),
+                "\n%{http_code}".to_string(),
+            ];
+            for header in build_http_headers_conditional(host, None, etag).lines() {
                 args.push("-H".to_string());
                 args.push(header.to_string());
             }
@@ -551,7 +702,47 @@ impl HttpClient for SystemHttpClient {
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            Ok(out.stdout)
+            parse_curl_response(&out.stdout)
         }
     }
+}
+
+/// Separa cabeçalhos/corpo/status da saída do curl de desenvolvimento
+/// (`-D -` + `-w`): último bloco de cabeçalhos vale (redirecionamentos).
+#[cfg(not(windows))]
+fn parse_curl_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let text = String::from_utf8_lossy(raw);
+    let (rest, code) = text
+        .rsplit_once('\n')
+        .ok_or_else(|| "resposta HTTP inválida".to_string())?;
+    let status: u32 = code
+        .trim()
+        .parse()
+        .map_err(|_| "resposta HTTP inválida".to_string())?;
+    let mut etag = None;
+    let mut body_start = 0usize;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            body_start = offset;
+            continue;
+        }
+        if let Some(value) = trimmed
+            .to_ascii_lowercase()
+            .starts_with("etag:")
+            .then(|| trimmed[5..].trim().to_string())
+        {
+            etag = Some(value);
+        }
+    }
+    if status != 304 && !(200..300).contains(&status) {
+        return Err(format!("servidor respondeu HTTP {status}"));
+    }
+    Ok(HttpResponse {
+        status,
+        etag,
+        body: rest.as_bytes()[body_start.min(rest.len())..].to_vec(),
+    })
 }

@@ -92,6 +92,35 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
     request("GET", url, None, None)
 }
 
+/// GET condicional com `If-None-Match`: devolve status (200/304), ETag da
+/// resposta e corpo (vazio em 304), para a verificação periódica não baixar
+/// de novo a mesma release.
+pub fn get_conditional(
+    url: &str,
+    etag: Option<&str>,
+) -> Result<crate::update::HttpResponse, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match request_once("GET", url, None, None, etag) {
+            Ok(response) => return Ok(response),
+            Err(e) => {
+                if e.final_message {
+                    return Err(e.message);
+                }
+                let retryable = e.retryable;
+                last_err = e.message;
+                if !retryable || attempt == 2 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+        }
+    }
+    Err(format!(
+        "requisição HTTPS falhou ({last_err}). Confira a internet e tente de novo."
+    ))
+}
+
 /// Requisição HTTPS genérica (GET/POST) para atualização e notificação.
 /// A URL nunca é incluída nas mensagens de erro (pode conter token).
 pub fn request(
@@ -106,8 +135,8 @@ pub fn request(
     // só pioraria o limite; a próxima tentativa é no ciclo seguinte.
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match request_once(method, url, body, content_type) {
-            Ok(body) => return Ok(body),
+        match request_once(method, url, body, content_type, None) {
+            Ok(response) => return Ok(response.body),
             Err(e) => {
                 if e.final_message {
                     return Err(e.message);
@@ -147,7 +176,8 @@ fn request_once(
     url: &str,
     body: Option<&str>,
     content_type: Option<&str>,
-) -> Result<Vec<u8>, RequestError> {
+    etag: Option<&str>,
+) -> Result<crate::update::HttpResponse, RequestError> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| RequestError::from("atualização só aceita HTTPS".to_string()))?;
@@ -219,7 +249,11 @@ fn request_once(
         );
         // User-Agent explícito no cabeçalho (a API do GitHub exige e
         // responde 403 sem ele), Accept próprio na API e */* nos assets.
-        let headers = wide(&crate::update::build_http_headers(host, content_type));
+        let headers = wide(&crate::update::build_http_headers_conditional(
+            host,
+            content_type,
+            etag,
+        ));
         let body_bytes = body.unwrap_or("").as_bytes();
         if WinHttpSendRequest(
             request.0,
@@ -261,6 +295,14 @@ fn request_once(
                 "WinHttpQueryHeaders falhou ({})",
                 GetLastError()
             )));
+        }
+        let response_etag = query_custom_header(request.0, "ETag");
+        if status == 304 {
+            return Ok(crate::update::HttpResponse {
+                status,
+                etag: response_etag,
+                body: Vec::new(),
+            });
         }
         if !(200..300).contains(&status) {
             // Lê um pedaço do corpo só para reconhecer limite de consultas
@@ -312,7 +354,11 @@ fn request_once(
                 ));
             }
         }
-        Ok(body)
+        Ok(crate::update::HttpResponse {
+            status,
+            etag: response_etag,
+            body,
+        })
     }
 }
 

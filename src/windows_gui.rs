@@ -2423,7 +2423,18 @@ impl App {
         self.begin_busy(what, cancellable);
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
-        std::thread::spawn(move || work(tx, cancel));
+        std::thread::spawn(move || {
+            // Panic de trabalhador nunca deixa a tela presa em "ocupado":
+            // vira evento de falha, que encerra o estado ocupado.
+            let panic_tx = tx.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(tx, cancel))).is_err()
+            {
+                let _ = panic_tx.send(Event::Failed(
+                    "Falha interna inesperada. O programa continua aberto; tente de novo e confira o Registro."
+                        .to_string(),
+                ));
+            }
+        });
     }
 
     fn on_device_changed(&mut self) {
@@ -3070,8 +3081,10 @@ impl App {
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(check_latest_now)
+                .unwrap_or_else(|_| Err("falha interna ao verificar atualização".to_string()));
             let _ = tx.send(Event::UpdateChecked {
-                result: check_latest_now(),
+                result,
                 automatic: true,
             });
         });
@@ -3305,7 +3318,8 @@ impl App {
                 self.end_busy();
             }
             Event::UpdateChecked { result, automatic } => {
-                self.update_schedule.finish_check();
+                self.update_schedule
+                    .finish_check_result(self.elapsed_secs(), result.is_ok());
                 if automatic {
                     match update::decide_auto_update(
                         &result,
@@ -3334,7 +3348,7 @@ impl App {
                                 release.tag
                             )),
                             Err(e) => self.log(&format!(
-                                "Verificação automática de atualização falhou (tenta de novo em 15 minutos): {e}"
+                                "Verificação automática de atualização falhou (tenta de novo sozinho mais tarde): {e}"
                             )),
                         },
                     }
@@ -3391,7 +3405,7 @@ impl App {
                 Err(e) => {
                     if automatic {
                         self.log(&format!(
-                                "Atualização automática não instalada (tenta de novo em 15 minutos): {e}"
+                                "Atualização automática não instalada (tenta de novo sozinho mais tarde): {e}"
                             ));
                     } else {
                         self.log(&format!("ERRO: {e}"));

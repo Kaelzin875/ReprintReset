@@ -68,21 +68,68 @@ pub enum Event {
     Failed(String),
 }
 
+/// Cache condicional da release (ETag+corpo) guardado na pasta de dados:
+/// a verificação a cada 15 minutos manda `If-None-Match` e o GitHub
+/// responde 304 sem corpo quando nada mudou. Só dados públicos da release.
+fn release_cache_path() -> PathBuf {
+    crate::app_ops::data_folder().join("atualizacao_cache.txt")
+}
+
+fn load_release_cache() -> update::ReleaseCache {
+    std::fs::read(release_cache_path())
+        .ok()
+        .and_then(|data| update::ReleaseCache::from_bytes(&data))
+        .unwrap_or_default()
+}
+
+fn save_release_cache(cache: &update::ReleaseCache) {
+    let path = release_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, cache.to_bytes());
+}
+
 /// Consulta a release mais recente no GitHub (rodar em thread separada).
+/// Panic interno vira erro comum: a verificação nunca fica presa em
+/// "em andamento" nem derruba a interface.
 pub fn check_latest_now() -> Result<Option<Release>, String> {
-    let current = update::Version::parse(update::CURRENT_VERSION)
-        .ok_or_else(|| "versão atual inválida".to_string())?;
-    let mut client = update::SystemHttpClient;
-    update::check_latest(&mut client, &update::latest_release_api_url(), &current)
+    let result = std::panic::catch_unwind(|| {
+        let current = update::Version::parse(update::CURRENT_VERSION)
+            .ok_or_else(|| "versão atual inválida".to_string())?;
+        let mut client = update::SystemHttpClient;
+        let mut cache = load_release_cache();
+        let checked = update::check_latest_cached(
+            &mut client,
+            &update::latest_release_api_url(),
+            &current,
+            &mut cache,
+        );
+        if checked.is_ok() {
+            save_release_cache(&cache);
+        }
+        checked
+    });
+    match result {
+        Ok(result) => result,
+        Err(_) => Err("falha interna ao verificar atualização".to_string()),
+    }
 }
 
 /// Baixa, confere o SHA-256 e instala a release (rodar em thread separada).
 /// Devolve a tag instalada; vale ao reiniciar o programa.
 pub fn install_release_now(release: &Release) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut client = update::SystemHttpClient;
-    update::download_and_install(&mut client, release, &exe)?;
-    Ok(release.tag.clone())
+    let release = release.clone();
+    let result = std::panic::catch_unwind(move || {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut client = update::SystemHttpClient;
+        update::download_and_install(&mut client, &release, &exe)?;
+        Ok(release.tag.clone())
+    });
+    match result {
+        Ok(result) => result,
+        Err(_) => Err("falha interna ao instalar a atualização".to_string()),
+    }
 }
 
 // ---------------------------------------------------------------- transporte
@@ -129,7 +176,10 @@ impl TargetIo {
             };
             self.channel = Some(channel);
         }
-        Ok(self.channel.as_deref_mut().unwrap())
+        Ok(self
+            .channel
+            .as_deref_mut()
+            .ok_or("canal de controle indisponível")?)
     }
 }
 

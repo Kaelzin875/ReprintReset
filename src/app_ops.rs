@@ -458,13 +458,22 @@ pub fn data_folder() -> PathBuf {
 }
 
 /// Acrescenta uma linha ao registro.log (falha de disco não derruba o programa).
+/// Teto do registro.log antes de rotacionar para registro.log.old.
+pub const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
 pub fn append_log_file(folder: &std::path::Path, line: &str) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(folder);
+    let path = folder.join("registro.log");
+    // Rotação simples: arquivo grande demais vira .old (substituindo o
+    // anterior) para o registro não crescer sem limite com o app aberto.
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > LOG_MAX_BYTES {
+        let _ = std::fs::rename(&path, folder.join("registro.log.old"));
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(folder.join("registro.log"))
+        .open(&path)
     {
         let _ = writeln!(f, "{line}");
     }
