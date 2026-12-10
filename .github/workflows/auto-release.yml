@@ -1,5 +1,5 @@
-name: Release automática
-on:
+name: Auto Release
+"on":
   push:
     branches: [main]
     paths: ["Cargo.toml"]
@@ -10,7 +10,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Ler versão
+      - name: Ler versao
         id: versao
         shell: pwsh
         run: |
@@ -18,32 +18,34 @@ jobs:
           $v = $linha.Matches[0].Groups[1].Value
           "tag=v$v" >> $env:GITHUB_OUTPUT
           "versao=$v" >> $env:GITHUB_OUTPUT
-      - name: Verificar se a release já existe
+      - name: Verificar se a release ja existe
         id: existe
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           gh release view "${{ steps.versao.outputs.tag }}" 2>$null
           if ($LASTEXITCODE -eq 0) { "existe=sim" >> $env:GITHUB_OUTPUT } else { "existe=nao" >> $env:GITHUB_OUTPUT }
+          exit 0
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.existe.outputs.existe == 'nao'
+        if: "${{ steps.existe.outputs.existe == 'nao' }}"
       - run: cargo test
-        if: steps.existe.outputs.existe == 'nao'
+        if: "${{ steps.existe.outputs.existe == 'nao' }}"
       - run: cargo build --release
-        if: steps.existe.outputs.existe == 'nao'
+        if: "${{ steps.existe.outputs.existe == 'nao' }}"
       - name: Gerar SHA-256
-        if: steps.existe.outputs.existe == 'nao'
+        if: "${{ steps.existe.outputs.existe == 'nao' }}"
         shell: pwsh
         run: |
           $hash = (Get-FileHash target/release/ReprintResetRust.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  ReprintResetRust.exe" | Out-File -Encoding ascii ReprintResetRust.exe.sha256
           Copy-Item target/release/ReprintResetRust.exe .
       - uses: softprops/action-gh-release@v2
-        if: steps.existe.outputs.existe == 'nao'
+        if: "${{ steps.existe.outputs.existe == 'nao' }}"
         with:
-          tag_name: ${{ steps.versao.outputs.tag }}
-          name: ReprintReset ${{ steps.versao.outputs.versao }}
+          tag_name: "${{ steps.versao.outputs.tag }}"
+          name: "ReprintReset ${{ steps.versao.outputs.versao }}"
           files: |
             ReprintResetRust.exe
             ReprintResetRust.exe.sha256
