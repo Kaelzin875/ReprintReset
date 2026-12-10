@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Reprint Reset em Rust: reset das almofadas e manutenção da cabeça Epson.
 //!
-//! Port da versão C# 1.1.1, sem dependências externas (só a biblioteca padrão):
-//! base de modelos do reinkpy, EPSON-CTRL por USB/D4 (Windows) ou SNMP,
-//! manutenção remote mode (CH/NC) por USB ou rede (RAW 9100 / LPR 515).
+//! Port da versão C# 1.1.1: base de modelos do reinkpy, EPSON-CTRL por
+//! USB/D4 (Windows) ou SNMP, manutenção remote mode (CH/NC) por USB ou rede
+//! (RAW 9100 / LPR 515). O núcleo usa só a biblioteca padrão; a interface
+//! gráfica padrão no Windows é egui/eframe (`egui_gui`, dependência só
+//! Windows), com a antiga Win32 mantida como alternativa.
 
 pub mod app_ops;
 pub mod d4;
 pub mod discovery;
+#[cfg(windows)]
+pub mod egui_gui;
 pub mod epson;
+#[cfg(windows)]
+pub mod gui_backend;
 pub mod gui_state;
 #[cfg(windows)]
 mod logo_data;

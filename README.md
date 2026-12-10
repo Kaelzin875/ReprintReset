@@ -1,7 +1,8 @@
-# Reprint — Reprint Reset 2.0.1 (Rust)
+# Reprint — Reprint Reset 2.0.2 (Rust)
 
-Port da versão C# 1.1.1 para Rust, sem dependências externas (só a biblioteca
-padrão). Licença AGPL-3.0-or-later.
+Port da versão C# 1.1.1 para Rust. O núcleo usa só a biblioteca padrão; a
+interface gráfica padrão no Windows usa egui/eframe (dependência só do alvo
+Windows). Licença AGPL-3.0-or-later.
 
 ## O que já foi portado
 
@@ -19,23 +20,27 @@ padrão). Licença AGPL-3.0-or-later.
 - Travas de segurança da 1.1.1: no máximo 2 power cleanings por sequência;
   power cleaning exige conferência explícita de tanques/almofada/vazamentos;
   se o fim de uma power não for confirmado, a sequência para.
-- Interface gráfica nativa do Windows (Win32 via FFI, sem dependências):
-  abrir o exe sem argumentos mostra a janela guiada em português (painel de
-  estado/próximo passo, abas Almofadas/Cabeça/OS/Registro, busca USB/rede, IP
-  manual, modelo, contadores com Situação, dump, restaurar backup, guia de
-  níveis de tinta, limpezas com força/grupo/automáticas/parar, registro salvo
-  e botão de atualização). Operações longas rodam em thread separada. A janela
-  é redimensionável, usa fonte Segoe UI/tema do Windows e consciência de DPI.
-  Identidade visual Reprint: logo circular preta com impressora branca/azul,
-  cabeçalho preto com faixa azul vivo e fundo claro azulado (somente cores da logo;
-  bytes da logo em `src/logo_data.rs`, gerados por `tools/gen_logo.py`, embutidos
-  no exe e usados como ícone da janela, sem arquivo binário no repositório).
-  Na 2.0.1 a tela inteira ganhou o mesmo acabamento: botões arredondados
-  desenhados pelo app (primário azul da logo, secundário branco com borda
-  azulada, estados hover/pressionado/desabilitado/foco), abas em pílulas,
-  cartões brancos com borda suave e sombra leve, campos com margem interna e
-  layout em escala uniforme centralizada, sem corte à direita/embaixo em
-  notebook 1366x768 maximizado.
+- Interface gráfica moderna do Windows (egui/eframe, OpenGL/glow): abrir o
+  exe sem argumentos mostra a janela guiada em português com widgets
+  arredondados de verdade (botões, combos, radios, checkboxes, campos de
+  texto e abas em pílulas desenhados pelo egui, sem controles nativos
+  quadrados disfarçados), cartões brancos com sombra leve e paleta só da
+  logo aprovada (preto, azul vivo #1965D2, branco e derivados azulados/cinza;
+  logo decodificada dos bytes em `src/logo_data.rs` para textura e ícone).
+  Paridade completa com a GUI anterior: painel de estado/próximo passo,
+  busca USB/rede, IP manual, seleção de impressora, modelo editável com
+  combo de busca na base, serial exibido (nunca registrado),
+  cadastrar/ver cliente/OS, abas Almofadas (ler/zerar com tabela Situação,
+  salvar leitura, restaurar backup por diálogo ou caminho, dump EEPROM,
+  guia de níveis de tinta, abrir pasta), Cabeça (teste de bicos,
+  força/grupo, limpeza avulsa e automáticas com quantidade/intervalo/parar/
+  teste final, notificação Telegram com token mascarado), OS completa
+  (formulário, código gerado, busca/histórico/estatísticas), Registro
+  visível, Como usar/Sobre e buscar/instalar atualização. Confirmações de
+  segurança (checklist power e 2ª power) são diálogos modais; operações
+  longas rodam em thread com progresso e cancelamento, sem travar a tela.
+  A GUI Win32 antiga continua no exe como alternativa: `ReprintResetRust.exe
+  gui-win32`. As duas compartilham o backend (`src/gui_backend.rs`).
 - Busca de rede completa: impressoras instaladas no Windows lidas do registro
   (portas Standard TCP/IP com IP/host e portas WSD via LocationInformation do
   DAFWSDProvider, somente leitura), mais descoberta SNMP por broadcast global

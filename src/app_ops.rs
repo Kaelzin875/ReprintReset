@@ -7,7 +7,7 @@
 use crate::gui_state::{fmt_secs, validate_cleaning_plan, CleaningPlan};
 use crate::maintenance::{
     build_head_cleaning_group, build_job_end, build_nozzle_check, wait_until_finished,
-    CleaningStrength, DateTimeParts, PrinterState, WaitConfig, WaitOutcome,
+    CleaningStrength, DateTimeParts, PrinterState, WaitConfig, WaitKind, WaitOutcome,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,9 +75,11 @@ pub struct SequenceCallbacks<'a> {
     pub now: &'a dyn Fn() -> DateTimeParts,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for(
     io: &mut dyn PrinterIo,
     what: &str,
+    kind: WaitKind,
     power: bool,
     fallback_secs: u64,
     config: &SequenceConfig,
@@ -92,8 +94,18 @@ fn wait_for(
         config.wait
     };
     let (outcome, last, elapsed) = wait_until_finished(
-        || io.read_status(),
+        || {
+            let state = io.read_status();
+            if state.is_none() {
+                // Sessão de status quebrada (ex.: D4 após o comando de
+                // manutenção): descartar para a próxima consulta reabrir,
+                // em vez de repetir o erro na mesma sessão morta.
+                io.reset_status_session();
+            }
+            state
+        },
         wait_config,
+        kind,
         cancel,
         |st, t| {
             (cb.progress)(format!(
@@ -112,6 +124,12 @@ fn wait_for(
             ));
             Ok(outcome)
         }
+        WaitOutcome::FinishedUnconfirmed => {
+            (cb.log)(format!(
+                "{what}: a impressora ficou pronta o tempo todo e o status não confirmou a impressão.                  Confira a folha; se ela não saiu, verifique papel/tampa e tente de novo."
+            ));
+            Ok(outcome)
+        }
         WaitOutcome::NotStarted => Err(format!(
             "A impressora não iniciou \"{what}\": ela ficou pronta o tempo todo, então o comando foi ignorado e nada foi executado. \
              Isso pode acontecer com limpeza seletiva (preto/coloridas) em modelo que não respeita o grupo. \
@@ -122,25 +140,77 @@ fn wait_for(
             last.map(|s| s.text()).unwrap_or_default()
         )),
         WaitOutcome::Unknown => {
+            // Comando já entregue, mas o status ficou indisponível (visto
+            // na L455: sessão D4 quebra após a manutenção). Aguardar o
+            // tempo estimado tentando reabrir o status espaçado; se voltar
+            // pronta, confirma. Sem voltar, conclui sem falso erro — exceto
+            // power cleaning, que segue sem confirmação para a trava não
+            // encadear o próximo ciclo.
             let rest = fallback_secs.saturating_sub(elapsed.as_secs());
             (cb.log)(format!(
-                "Não consegui ler o status da impressora. Vou aguardar {} (tempo estimado), sem confirmar o fim pelo status.",
+                "Status indisponível após o comando entregue. Vou aguardar {} (tempo estimado), tentando reabrir o status, sem confirmar o fim por ele.",
                 fmt_secs(rest)
             ));
-            if !countdown(
-                rest,
-                cancel,
-                |left| {
-                    format!(
-                        "{what} em andamento (estimado) — termina em {}",
-                        fmt_secs(left)
-                    )
-                },
-                cb.progress,
-            ) {
-                return Ok(WaitOutcome::Cancelled);
+            let deadline = Instant::now() + Duration::from_secs(rest);
+            let mut next_attempt = Instant::now() + Duration::from_secs(15);
+            let mut last_seen: Option<PrinterState> = None;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(WaitOutcome::Cancelled);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                if now >= next_attempt {
+                    io.reset_status_session();
+                    if let Some(st) = io.read_status() {
+                        if st.is_error() {
+                            return Err(format!(
+                                "A impressora informou: {}. O processo foi interrompido.",
+                                st.text()
+                            ));
+                        }
+                        if st.ready() {
+                            (cb.log)(format!(
+                                "{what} terminou (status voltou: {}).",
+                                st.text()
+                            ));
+                            return Ok(WaitOutcome::Finished);
+                        }
+                        last_seen = Some(st);
+                    } else {
+                        io.reset_status_session();
+                    }
+                    next_attempt = Instant::now() + Duration::from_secs(15);
+                }
+                let left = deadline.saturating_duration_since(now).as_secs();
+                (cb.progress)(format!(
+                    "{what} em andamento (estimado) — termina em {}",
+                    fmt_secs(left)
+                ));
+                std::thread::sleep(Duration::from_millis(100));
             }
-            Ok(outcome)
+            if let Some(st) = last_seen {
+                if st.working() {
+                    (cb.log)(format!(
+                        "Aviso: a impressora continua ocupada ({}) após o tempo estimado.",
+                        st.text()
+                    ));
+                    return Ok(WaitOutcome::Timeout);
+                }
+            }
+            if power {
+                (cb.log)(
+                    "Fim da power cleaning não confirmado pelo status.".to_string(),
+                );
+                Ok(WaitOutcome::Unknown)
+            } else {
+                (cb.log)(format!(
+                    "{what} concluído pelo tempo estimado, sem confirmação do status. Confira a impressora/folha."
+                ));
+                Ok(WaitOutcome::FinishedUnconfirmed)
+            }
         }
         WaitOutcome::Timeout => {
             (cb.log)(format!(
@@ -189,6 +259,7 @@ pub fn run_nozzle_check(
     let outcome = wait_for(
         io,
         "Teste de bicos",
+        WaitKind::NozzleCheck,
         false,
         config.fallback_nozzle_secs,
         config,
@@ -277,6 +348,7 @@ pub fn run_cleaning_sequence(
             let outcome = wait_for(
                 io,
                 &cycle,
+                WaitKind::Cleaning,
                 power,
                 if power {
                     config.fallback_power_secs

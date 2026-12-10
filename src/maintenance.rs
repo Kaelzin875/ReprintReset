@@ -271,9 +271,24 @@ pub fn parse_status(r: &[u8]) -> Option<PrinterState> {
     })
 }
 
+/// Tipo de manutenção aguardada. A distinção importa quando o status nunca
+/// sai de "pronta": numa limpeza isso é comando ignorado (erro), mas no
+/// teste de bicos alguns modelos imprimem a folha sem reportar estado de
+/// trabalho no ST2 (ou terminam antes da 1ª consulta), então tratar como
+/// erro gera falso "não concluído" com a folha já impressa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitKind {
+    Cleaning,
+    NozzleCheck,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitOutcome {
     Finished,
+    /// Pronta o tempo todo no teste de bicos, após o tempo mínimo: a folha
+    /// pode ter impresso sem o ST2 mostrar trabalho. Concluir com aviso
+    /// brando para conferir a folha, sem fingir confirmação pelo status.
+    FinishedUnconfirmed,
     /// A impressora ficou pronta o tempo todo: o comando foi ignorado
     /// (visto na L355 com limpeza só das coloridas) e nada foi executado.
     NotStarted,
@@ -319,6 +334,7 @@ fn sleep_interruptible(d: Duration, cancel: &AtomicBool) -> bool {
 pub fn wait_until_finished<F, P, L>(
     mut read_state: F,
     config: WaitConfig,
+    kind: WaitKind,
     cancel: &AtomicBool,
     mut progress: P,
     mut log: L,
@@ -380,11 +396,22 @@ where
                     if ready_streak >= 2 && saw_working {
                         return (WaitOutcome::Finished, Some(st), start.elapsed());
                     }
-                    // Pronta desde o início até passar o tempo mínimo: o
-                    // comando não pegou. Não fingir que concluiu.
+                    // Pronta desde o início até passar o tempo mínimo.
+                    // Limpeza: o comando não pegou; não fingir que concluiu.
+                    // Teste de bicos: a folha pode ter impresso sem o ST2
+                    // mostrar trabalho; concluir sem confirmação (aviso
+                    // brando), em vez de erro falso com a folha na mão.
                     if ready_streak >= 2 && start.elapsed() >= config.min_cleaning {
-                        return (WaitOutcome::NotStarted, Some(st), start.elapsed());
+                        let outcome = match kind {
+                            WaitKind::Cleaning => WaitOutcome::NotStarted,
+                            WaitKind::NozzleCheck => WaitOutcome::FinishedUnconfirmed,
+                        };
+                        return (outcome, Some(st), start.elapsed());
                     }
+                } else {
+                    // Estado intermediário/desconhecido quebra a sequência
+                    // de "pronta": exige duas leituras prontas seguidas.
+                    ready_streak = 0;
                 }
                 last = Some(st);
             }

@@ -7,7 +7,7 @@ use reprint_reset::epson::{parse_eeprom_reply, parse_ieee1284, EpsonPrinter};
 use reprint_reset::maintenance::{
     build_head_cleaning, build_head_cleaning_group, build_job_end, build_nozzle_check,
     is_cleaning_sequence_allowed, parse_status, power_cycles, wait_until_finished, CleaningGroup,
-    CleaningStrength, DateTimeParts, WaitConfig, WaitOutcome,
+    CleaningStrength, DateTimeParts, WaitConfig, WaitKind, WaitOutcome,
 };
 use reprint_reset::modeldb;
 use reprint_reset::service::{self, DeviceEntry};
@@ -344,17 +344,66 @@ fn espera_pelo_fim() {
     };
     // Trabalhando -> pronta -> pronta = terminou.
     let mut seq = vec![mk(0x07), mk(0x04), mk(0x04)].into_iter();
-    let (outcome, _, _) =
-        wait_until_finished(|| seq.next().flatten(), config, &cancel, |_, _| {}, |_| {});
+    let (outcome, _, _) = wait_until_finished(
+        || seq.next().flatten(),
+        config,
+        WaitKind::NozzleCheck,
+        &cancel,
+        |_, _| {},
+        |_| {},
+    );
     assert_eq!(outcome, WaitOutcome::Finished);
-    // Pronta o tempo todo = comando ignorado, não concluiu.
-    let (outcome, _, _) = wait_until_finished(|| mk(0x04), config, &cancel, |_, _| {}, |_| {});
+    // Limpeza pronta o tempo todo = comando ignorado, não concluiu.
+    let (outcome, _, _) = wait_until_finished(
+        || mk(0x04),
+        config,
+        WaitKind::Cleaning,
+        &cancel,
+        |_, _| {},
+        |_| {},
+    );
     assert_eq!(outcome, WaitOutcome::NotStarted);
+    // Teste de bicos pronto o tempo todo: folha pode ter impresso sem o
+    // ST2 mostrar trabalho; conclui sem confirmação, sem erro falso.
+    let (outcome, _, _) = wait_until_finished(
+        || mk(0x04),
+        config,
+        WaitKind::NozzleCheck,
+        &cancel,
+        |_, _| {},
+        |_| {},
+    );
+    assert_eq!(outcome, WaitOutcome::FinishedUnconfirmed);
+    // Teste de bicos trabalhando (0x0F) -> pronta -> pronta = terminou.
+    let mut seq = vec![mk(0x0F), mk(0x04), mk(0x04)].into_iter();
+    let (outcome, _, _) = wait_until_finished(
+        || seq.next().flatten(),
+        config,
+        WaitKind::NozzleCheck,
+        &cancel,
+        |_, _| {},
+        |_| {},
+    );
+    assert_eq!(outcome, WaitOutcome::Finished);
     // Sem status 3x = desconhecido.
-    let (outcome, _, _) = wait_until_finished(|| None, config, &cancel, |_, _| {}, |_| {});
+    let (outcome, _, _) = wait_until_finished(
+        || None,
+        config,
+        WaitKind::Cleaning,
+        &cancel,
+        |_, _| {},
+        |_| {},
+    );
     assert_eq!(outcome, WaitOutcome::Unknown);
     // Erro para na hora.
-    let (outcome, last, _) = wait_until_finished(|| mk(0x00), config, &cancel, |_, _| {}, |_| {});
+    let (outcome, last, _) = wait_until_finished(
+        || mk(0x00),
+        config,
+        WaitKind::Cleaning,
+        &cancel,
+        |_, _| {},
+        |_| {},
+    );
     assert_eq!(outcome, WaitOutcome::Error);
     assert!(last.unwrap().is_error());
 }

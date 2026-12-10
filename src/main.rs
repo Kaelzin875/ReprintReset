@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Reprint Reset em Rust: sem argumentos abre a interface gráfica (Windows);
-//! com argumentos roda a linha de comando (diagnóstico).
+//! Reprint Reset em Rust: sem argumentos abre a interface gráfica egui
+//! (Windows); `gui-win32` abre a antiga; com outros argumentos roda a linha
+//! de comando (diagnóstico).
 
 use reprint_reset::app_ops::{now_parts, timestamp};
 use reprint_reset::epson::{encode, CtrlChannel};
 use reprint_reset::maintenance::{
     build_head_cleaning_group, build_job_end, build_nozzle_check, is_cleaning_sequence_allowed,
     parse_status, power_cycles, wait_until_finished, CleaningGroup, CleaningStrength, WaitConfig,
-    WaitOutcome,
+    WaitKind, WaitOutcome,
 };
 use reprint_reset::modeldb;
 use reprint_reset::service::{self, DeviceEntry};
@@ -24,10 +25,15 @@ fn main() -> ExitCode {
         reprint_reset::update::cleanup_old_exe(&exe);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
+    if args.is_empty() || args == ["gui-win32"] {
         #[cfg(windows)]
         {
-            return match reprint_reset::windows_gui::run() {
+            let result = if args.is_empty() {
+                reprint_reset::egui_gui::run()
+            } else {
+                reprint_reset::windows_gui::run()
+            };
+            return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("Erro: {e}");
@@ -169,7 +175,8 @@ fn print_help() {
          teste-bicos --ip X              imprime o teste de bicos (folha A4)\n  \
          limpar --forca fraca|media|forte --grupo todas|preto|coloridas --vezes N --ip X --confirmo\n  \
          bytes teste|limpeza [forca]     mostra os bytes do comando (diagnóstico)\n  \
-         atualizar [--verificar]         busca atualização no GitHub e instala\n\n\
+         atualizar [--verificar]         busca atualização no GitHub e instala\n  \
+         gui-win32                       abre a interface gráfica antiga (Win32)\n\n\
          Troque --ip X por --usb no Windows para usar o cabo. \
          Power cleaning exige também --conferi-tanques-e-almofada.",
         env!("CARGO_PKG_VERSION")
@@ -432,6 +439,7 @@ fn restore_command(args: &[String]) -> Result<(), String> {
 fn wait_for(
     target: &Target,
     what: &str,
+    kind: WaitKind,
     power: bool,
     fallback_secs: u64,
 ) -> Result<WaitOutcome, String> {
@@ -449,6 +457,7 @@ fn wait_for(
                 .and_then(parse_status)
         },
         config,
+        kind,
         &cancel,
         |st, t| {
             println!(
@@ -464,6 +473,12 @@ fn wait_for(
             println!("{what} terminou (levou {}).", fmt_secs(elapsed.as_secs()));
             Ok(outcome)
         }
+        WaitOutcome::FinishedUnconfirmed => {
+            println!(
+                "{what}: a impressora ficou pronta o tempo todo e o status não confirmou a impressão. Confira a folha."
+            );
+            Ok(outcome)
+        }
         WaitOutcome::NotStarted => Err(format!(
             "A impressora não iniciou \"{what}\": ela ficou pronta o tempo todo, então o comando foi ignorado e nada foi executado. \
              Isso pode acontecer com limpeza seletiva (preto/coloridas) em modelo que não respeita o grupo."
@@ -473,13 +488,41 @@ fn wait_for(
             last.map(|s| s.text()).unwrap_or_default()
         )),
         WaitOutcome::Unknown => {
+            // Status indisponível após comando entregue: espera estimada
+            // tentando reabrir o canal espaçado; power segue sem
+            // confirmação para não encadear o próximo ciclo.
             let rest = fallback_secs.saturating_sub(elapsed.as_secs());
             println!(
-                "Não consegui ler o status. Aguardando {} (tempo estimado), sem confirmar o fim pelo status.",
+                "Status indisponível após o comando entregue. Aguardando {} (tempo estimado), tentando reabrir o status.",
                 fmt_secs(rest)
             );
-            std::thread::sleep(Duration::from_secs(rest));
-            Ok(outcome)
+            let deadline = std::time::Instant::now() + Duration::from_secs(rest);
+            let mut next_attempt = std::time::Instant::now() + Duration::from_secs(15);
+            while std::time::Instant::now() < deadline {
+                if std::time::Instant::now() >= next_attempt {
+                    if let Ok(mut fresh) = target.ctrl_channel() {
+                        if let Some(st) = fresh
+                            .send(&encode(b"st", &[0x01]))
+                            .as_deref()
+                            .and_then(parse_status)
+                        {
+                            if st.ready() {
+                                println!("{what} terminou (status voltou: {}).", st.text());
+                                return Ok(WaitOutcome::Finished);
+                            }
+                        }
+                    }
+                    next_attempt = std::time::Instant::now() + Duration::from_secs(15);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if power {
+                println!("Fim da power cleaning não confirmado pelo status.");
+                Ok(WaitOutcome::Unknown)
+            } else {
+                println!("{what} concluído pelo tempo estimado, sem confirmação do status.");
+                Ok(WaitOutcome::FinishedUnconfirmed)
+            }
         }
         WaitOutcome::Timeout => {
             println!(
@@ -497,7 +540,7 @@ fn nozzle_command(args: &[String]) -> Result<(), String> {
     let target = Target::from_opts(&opts)?;
     println!("Coloque uma folha A4 na impressora.");
     target.send_maintenance(&build_nozzle_check(), "teste de bicos")?;
-    wait_for(&target, "Teste de bicos", false, 30)?;
+    wait_for(&target, "Teste de bicos", WaitKind::NozzleCheck, false, 30)?;
     target.send_maintenance(&build_job_end(), "fim do trabalho (JE)")?;
     println!("Teste de bicos concluído. Confira a folha: linhas falhadas indicam bicos entupidos.");
     Ok(())
@@ -549,7 +592,13 @@ fn clean_command(args: &[String]) -> Result<(), String> {
                     group.name_pt()
                 ),
             )?;
-            let outcome = wait_for(&target, &what, power, if power { 420 } else { 120 })?;
+            let outcome = wait_for(
+                &target,
+                &what,
+                WaitKind::Cleaning,
+                power,
+                if power { 420 } else { 120 },
+            )?;
             let has_next = c < cycles || i < count;
             if has_next
                 && (outcome == WaitOutcome::Timeout || (power && outcome == WaitOutcome::Unknown))

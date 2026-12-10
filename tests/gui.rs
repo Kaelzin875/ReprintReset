@@ -32,6 +32,8 @@ struct FakeIo {
     pending_working: bool,
     /// Simula impressora que ignora o comando (pronta o tempo todo).
     ignore_commands: bool,
+    /// Simula sessão de status quebrada após o comando (D4 sem resposta).
+    status_unavailable: bool,
 }
 
 impl FakeIo {
@@ -71,6 +73,9 @@ impl PrinterIo for FakeIo {
         Ok(())
     }
     fn read_status(&mut self) -> Option<PrinterState> {
+        if self.status_unavailable {
+            return None;
+        }
         if let Some(state) = self.states.pop_front() {
             return state;
         }
@@ -428,4 +433,92 @@ fn limpeza_ignorada_nao_finge_conclusao() {
     assert!(err.contains("nada foi executado"), "{err}");
     assert_eq!(io.ch_params(), vec![0x02]);
     assert!(!io.has_cmd(b"NC"), "não encadeou teste de bicos");
+}
+
+#[test]
+fn teste_de_bicos_pronto_o_tempo_todo_nao_da_erro_falso() {
+    // Folha imprime, mas o ST2 fica "pronta" o tempo todo (modelo que não
+    // reporta trabalho ou teste rápido demais): conclui com aviso brando
+    // no registro e ainda envia o JE, sem erro de "não concluído".
+    let mut io = FakeIo {
+        ignore_commands: true,
+        ..FakeIo::ready()
+    };
+    let harness = Harness::new();
+    let log = |m: String| harness.logs.borrow_mut().push(m);
+    let progress = |m: String| harness.progress.borrow_mut().push(m);
+    let mut confirm = || true;
+    let mut pick = |min: u32, _max: u32| min;
+    let now = || DateTimeParts {
+        year: 2026,
+        month: 12,
+        day: 9,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
+    let mut cb = SequenceCallbacks {
+        log: &log,
+        progress: &progress,
+        confirm_second_power: &mut confirm,
+        pick_interval: &mut pick,
+        now: &now,
+    };
+    let outcome =
+        run_nozzle_check(&mut io, &fast_config(), &AtomicBool::new(false), &mut cb).unwrap();
+    assert_eq!(
+        outcome,
+        SequenceOutcome::Completed {
+            cleanings: 0,
+            nozzle: true
+        }
+    );
+    assert!(io.has_cmd(b"NC") && io.has_cmd(b"JE"));
+    assert!(
+        harness
+            .logs
+            .borrow()
+            .iter()
+            .any(|m| m.contains("não confirmou a impressão")),
+        "aviso brando no registro: {:?}",
+        harness.logs.borrow()
+    );
+}
+
+#[test]
+fn status_indisponivel_apos_comando_conclui_sem_erro_falso() {
+    // L455 real: limpezas automáticas fraca 3x, comando entregue e a
+    // sessão D4 de status quebra ("sem resposta"/"sem crédito"). Deve
+    // concluir pelo tempo estimado com aviso, sem erro falso.
+    let mut io = FakeIo {
+        status_unavailable: true,
+        ..FakeIo::ready()
+    };
+    let mut p = plan(CleaningStrength::Fraca, 3);
+    p.nozzle_after = true;
+    let outcome = run_plan(&mut io, &p, true, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        outcome,
+        SequenceOutcome::Completed {
+            cleanings: 3,
+            nozzle: true
+        }
+    );
+    assert_eq!(io.ch_params(), vec![0x00, 0x00, 0x00]);
+    assert!(io.has_cmd(b"NC") && io.has_cmd(b"JE"));
+}
+
+#[test]
+fn status_indisponivel_power_nao_encadeia() {
+    // Trava mantida: power sem confirmação não envia o próximo ciclo/teste.
+    let mut io = FakeIo {
+        status_unavailable: true,
+        ..FakeIo::ready()
+    };
+    let mut p = plan(CleaningStrength::Forte, 1);
+    p.nozzle_after = true;
+    let result = run_plan(&mut io, &p, true, &AtomicBool::new(false));
+    assert!(result.unwrap_err().contains("Não confirmei o fim"));
+    assert_eq!(io.ch_params(), vec![0x10], "só a primeira power");
+    assert!(!io.has_cmd(b"NC"));
 }

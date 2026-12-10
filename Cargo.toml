@@ -1,6 +1,6 @@
 [package]
 name = "reprint-reset"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Reset das almofadas e manutenção da cabeça de impressão Epson (versão em Rust)"
@@ -12,6 +12,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "ReprintResetRust"
 path = "src/main.rs"
+
+# Interface gráfica moderna (egui/eframe, OpenGL/glow) só no Windows: a CLI e
+# os testes no Linux não pagam o custo nem as dependências dela.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 
 [profile.release]
 opt-level = 3
