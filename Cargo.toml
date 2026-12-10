@@ -25,3 +25,4 @@ codegen-units = 1
 strip = true
 
 # Release automática ativada.
+# Release automática corrigida.
