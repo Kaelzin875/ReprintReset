@@ -1,4 +1,4 @@
-# Reprint OS 2.1.1 (Rust)
+# Reprint OS 2.1.2 (Rust)
 
 Port da versão C# 1.1.1 para Rust. O núcleo usa só a biblioteca padrão; a
 interface gráfica padrão no Windows usa egui/eframe (dependência só do alvo
@@ -41,6 +41,17 @@ Windows). Licença AGPL-3.0-or-later.
   longas rodam em thread com progresso e cancelamento, sem travar a tela.
   A GUI Win32 antiga continua no exe como alternativa: `ReprintResetRust.exe
   gui-win32`. As duas compartilham o backend (`src/gui_backend.rs`).
+- Inicialização protegida da interface moderna: se o egui/OpenGL falhar ao
+  abrir (ex.: erro na "dummy window" de criação do contexto em driver de
+  vídeo problemático), o programa abre sozinho a interface alternativa
+  Win32 no mesmo processo e registra o motivo em `registro.log`. Antes de
+  iniciar o egui ele grava o marcador `inicializacao-egui.txt` (versão e
+  pid) na pasta de dados e apaga após o primeiro quadro; se a abertura
+  anterior da mesma versão morreu antes disso, abre direto a Win32 (sem
+  alternar crash/abertura) e uma versão futura tenta a moderna de novo. No
+  reinício automático pós-atualização, o processo novo aguarda o antigo
+  sair (argumento interno `--reiniciar-apos <pid>` + mutex nomeado de
+  instância, com tempo limite) antes de abrir a janela.
 - Busca de rede completa: impressoras instaladas no Windows lidas do registro
   (portas Standard TCP/IP com IP/host e portas WSD via LocationInformation do
   DAFWSDProvider, somente leitura), mais descoberta SNMP por broadcast global

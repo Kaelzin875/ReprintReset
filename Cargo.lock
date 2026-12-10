@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "reprint-reset"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "eframe",
 ]

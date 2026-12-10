@@ -25,22 +25,10 @@ fn main() -> ExitCode {
         reprint_reset::update::cleanup_old_exe(&exe);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args == ["gui-win32"] {
+    if reprint_reset::startup::is_gui_args(&args) {
         #[cfg(windows)]
         {
-            let result = if args.is_empty() && cfg!(feature = "egui-gui") {
-                #[cfg(feature = "egui-gui")]
-                {
-                    reprint_reset::egui_gui::run()
-                }
-                #[cfg(not(feature = "egui-gui"))]
-                {
-                    reprint_reset::windows_gui::run()
-                }
-            } else {
-                reprint_reset::windows_gui::run()
-            };
-            return match result {
+            return match run_gui(&args) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("Erro: {e}");
@@ -56,6 +44,89 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Abre a GUI com as proteções de inicialização (`startup`): no reinício
+/// automático aguarda o processo antigo sair (pid + mutex de instância)
+/// antes de criar janela/contexto OpenGL; se a interface moderna (egui)
+/// falhar ou tiver derrubado a abertura anterior, cai para a Win32 em vez
+/// de deixar o usuário sem programa. Tudo registrado em `registro.log`.
+#[cfg(windows)]
+fn run_gui(args: &[String]) -> Result<(), String> {
+    use reprint_reset::app_ops::{append_log_file, data_folder};
+    use reprint_reset::startup::{
+        acquire_instance_mutex, parse_restart_pid, process_is_alive, run_gui_with_fallback,
+        wait_for_previous_process, GuiLaunch, MutexOutcome, RestartWait, RESTART_MUTEX_TIMEOUT,
+        RESTART_PID_TIMEOUT, RESTART_POLL,
+    };
+    let folder = data_folder();
+    let log = |msg: &str| {
+        append_log_file(&folder, &format!("{} [inicialização] {msg}", timestamp()));
+    };
+    let own_pid = std::process::id();
+    let restart_pid = parse_restart_pid(args);
+    if restart_pid.is_some() {
+        match wait_for_previous_process(
+            restart_pid,
+            own_pid,
+            RESTART_PID_TIMEOUT,
+            RESTART_POLL,
+            &process_is_alive,
+            &std::thread::sleep,
+        ) {
+            RestartWait::Exited => {
+                log("Reinício automático: processo anterior encerrado, abrindo a nova versão.")
+            }
+            RestartWait::TimedOut => log(
+                "Reinício automático: o processo anterior não encerrou no tempo limite; abrindo mesmo assim.",
+            ),
+            RestartWait::NotNeeded => {}
+        }
+    }
+    // Mutex de instância: segurado enquanto a GUI estiver aberta. No
+    // reinício, aguarda o antigo liberar; numa abertura normal com outra
+    // instância aberta, registra e abre mesmo assim (nunca sem programa).
+    let mutex_wait = if restart_pid.is_some() {
+        RESTART_MUTEX_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    let (_instance_mutex, outcome) = acquire_instance_mutex(mutex_wait);
+    match outcome {
+        MutexOutcome::Acquired => {}
+        MutexOutcome::AbandonedAcquired => {
+            log("A instância anterior terminou de forma inesperada; abrindo normalmente.")
+        }
+        MutexOutcome::AlreadyRunning => {
+            log("Outra instância já está aberta; abrindo esta mesmo assim.")
+        }
+        MutexOutcome::Unavailable => {
+            log("Aviso: não consegui usar o mutex de instância; abrindo mesmo assim.")
+        }
+    }
+    let launch = GuiLaunch {
+        folder: &folder,
+        version: env!("CARGO_PKG_VERSION"),
+        pid: own_pid,
+        win32_requested: args.iter().any(|a| a == "gui-win32"),
+        egui_available: cfg!(feature = "egui-gui"),
+    };
+    run_gui_with_fallback(
+        &launch,
+        || {
+            #[cfg(feature = "egui-gui")]
+            {
+                reprint_reset::egui_gui::run()
+            }
+            #[cfg(not(feature = "egui-gui"))]
+            {
+                // Build sem egui (Win7): a decisão nunca escolhe este ramo.
+                Err("interface moderna indisponível nesta versão".to_string())
+            }
+        },
+        reprint_reset::windows_gui::run,
+        &log,
+    )
 }
 
 fn run(args: &[String]) -> Result<(), String> {

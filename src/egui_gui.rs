@@ -326,6 +326,9 @@ struct App {
     cancellable: bool,
     close_after_done: bool,
     started: bool,
+    /// Primeiro quadro desenhado: apaga o marcador de inicialização
+    /// (`startup`), provando que a interface moderna abriu sem crash.
+    first_frame_done: bool,
     // atualização automática (ao abrir e a cada 15 minutos, sem confirmar)
     opened_at: Instant,
     update_schedule: AutoUpdateSchedule,
@@ -421,6 +424,7 @@ impl App {
             cancellable: false,
             close_after_done: false,
             started: false,
+            first_frame_done: false,
             opened_at: Instant::now(),
             update_schedule: AutoUpdateSchedule::new(),
             pending_auto_update: None,
@@ -1041,14 +1045,17 @@ impl App {
                     "Atualizado para {tag}. Reiniciando automaticamente..."
                 ));
                 self.installed_update = None;
-                match std::env::current_exe()
-                    .and_then(|exe| std::process::Command::new(exe).spawn())
-                {
+                // O processo novo aguarda este sair (pid + mutex, ver
+                // `startup`) antes de criar janela/contexto OpenGL.
+                match std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .args(crate::startup::restart_args(std::process::id()))
+                        .spawn()
+                }) {
                     Ok(_) => ctx.send_viewport_cmd(ViewportCommand::Close),
                     Err(e) => {
                         self.log(&format!("ERRO ao reiniciar automaticamente: {e}"));
                         self.update_restart_blocked = true;
-                        self.update_restart_blocked = false;
                         self.installed_update = Some(tag);
                     }
                 }
@@ -2510,6 +2517,14 @@ impl eframe::App for App {
                     });
             });
         self.show_dialog(ctx);
+        if !self.first_frame_done {
+            // Primeiro quadro montado com sucesso: a interface moderna
+            // abriu, então o marcador de inicialização pode sair. Se o
+            // processo morrer antes daqui (ex.: dummy window/OpenGL), o
+            // marcador fica e a próxima abertura cai para a Win32.
+            self.first_frame_done = true;
+            crate::startup::clear_own_marker(&data_folder(), std::process::id());
+        }
         // As threads de trabalho avisam por canal; repintar de tempos em
         // tempos mantém progresso/registro vivos sem travar a tela.
         ctx.request_repaint_after(std::time::Duration::from_millis(120));

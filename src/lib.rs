@@ -29,6 +29,7 @@ pub mod notify;
 pub mod os_store;
 pub mod service;
 pub mod snmp;
+pub mod startup;
 pub mod update;
 #[cfg(windows)]
 pub mod windows_discovery;

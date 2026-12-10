@@ -3153,9 +3153,14 @@ impl App {
                     "Atualizado para {tag}. Reiniciando automaticamente..."
                 ));
                 self.installed_update = None;
-                match std::env::current_exe()
-                    .and_then(|exe| std::process::Command::new(exe).spawn())
-                {
+                // O processo novo aguarda este sair (pid + mutex, ver
+                // `startup`); a versão nova tenta a interface moderna de
+                // novo e, se falhar, a proteção volta para esta Win32.
+                match std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .args(crate::startup::restart_args(std::process::id()))
+                        .spawn()
+                }) {
                     Ok(_) => unsafe {
                         DestroyWindow(self.hwnd);
                     },
