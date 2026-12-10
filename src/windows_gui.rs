@@ -8,7 +8,8 @@
 
 use crate::app_ops::{append_log_file, clock_hms, data_folder, now_parts, timestamp};
 use crate::gui_backend::{
-    open_file_dialog, probe_ip, run_head_worker, search_devices, Event, TargetIo,
+    check_latest_now, install_release_now, open_file_dialog, probe_ip, run_head_worker,
+    search_devices, Event, TargetIo,
 };
 use crate::gui_state::{
     counter_situation, ink_levels_guide_text, model_support_text, parse_ip, parse_u32_field,
@@ -22,11 +23,12 @@ use crate::os_store::{
     self, Customer, DeviceKind, NewDevice, NewServiceOrder, OrderStatus, Printer,
 };
 use crate::service::{self, DeviceEntry, OperationResult};
-use crate::update::{self, Release};
+use crate::update::{self, AutoUpdateDecision, AutoUpdateSchedule, Release};
 use std::ffi::OsStr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 type Hwnd = isize;
 type Wparam = usize;
@@ -917,6 +919,12 @@ struct App {
     white_brush: isize,
     primary_buttons: Vec<Hwnd>,
     header_buttons: Vec<Hwnd>,
+    // atualização automática (ao abrir e a cada 15 minutos, sem confirmar)
+    opened_at: Instant,
+    update_schedule: AutoUpdateSchedule,
+    pending_auto_update: Option<Release>,
+    /// Evita reentrada do timer durante diálogos modais (MessageBox).
+    polling: bool,
 }
 
 // ---------------------------------------------------------------- transporte
@@ -2998,30 +3006,95 @@ impl App {
         });
     }
 
+    fn elapsed_secs(&self) -> u64 {
+        self.opened_at.elapsed().as_secs()
+    }
+
+    /// Botão manual "Buscar atualização" (pede confirmação se houver nova).
     fn check_update(&mut self) {
+        if !self.update_schedule.begin_check(self.elapsed_secs()) {
+            self.log("Já há uma verificação de atualização em andamento.");
+            return;
+        }
         self.log("Procurando atualização no GitHub...");
         self.spawn("Procurando atualização", false, move |tx, _cancel| {
-            let result = (|| -> Result<Option<Release>, String> {
-                let current = update::Version::parse(update::CURRENT_VERSION)
-                    .ok_or_else(|| "versão atual inválida".to_string())?;
-                let mut client = update::SystemHttpClient;
-                update::check_latest(&mut client, &update::latest_release_api_url(), &current)
-            })();
-            let _ = tx.send(Event::UpdateChecked(result));
+            let _ = tx.send(Event::UpdateChecked {
+                result: check_latest_now(),
+                automatic: false,
+            });
         });
     }
 
-    fn install_update(&mut self, release: Release) {
-        self.log(&format!("Baixando atualização {}...", release.tag));
-        self.spawn("Instalando atualização", false, move |tx, _cancel| {
-            let result = (|| -> Result<String, String> {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                let mut client = update::SystemHttpClient;
-                update::download_and_install(&mut client, &release, &exe)?;
-                Ok(release.tag.clone())
-            })();
-            let _ = tx.send(Event::UpdateInstalled(result));
+    /// Verificação automática ao abrir e a cada 15 minutos, em thread
+    /// separada e sem marcar ocupado; erro/sem novidade: só registro.
+    fn maybe_auto_check(&mut self) {
+        let now = self.elapsed_secs();
+        if !self.update_schedule.should_check(now) || !self.update_schedule.begin_check(now) {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::UpdateChecked {
+                result: check_latest_now(),
+                automatic: true,
+            });
         });
+    }
+
+    /// Instala a versão encontrada durante uma operação ao ficar ocioso.
+    fn maybe_install_pending(&mut self) {
+        if self.state.busy {
+            return;
+        }
+        if let Some(release) = self.pending_auto_update.take() {
+            self.install_update(release, true);
+        }
+    }
+
+    fn install_update(&mut self, release: Release, automatic: bool) {
+        self.log(&format!(
+            "{} atualização {}...",
+            if automatic {
+                "Instalando automaticamente a"
+            } else {
+                "Baixando"
+            },
+            release.tag
+        ));
+        self.spawn("Instalando atualização", false, move |tx, _cancel| {
+            let _ = tx.send(Event::UpdateInstalled {
+                result: install_release_now(&release),
+                automatic,
+            });
+        });
+    }
+
+    /// Depois da instalação automática: avisa e oferece reiniciar agora.
+    fn offer_restart(&mut self, tag: &str) {
+        let restart = msgbox(
+            self.hwnd,
+            &format!(
+                "Atualizado automaticamente para {tag}.\n\nReiniciar o programa agora para usar a nova versão?"
+            ),
+            "Atualização",
+            MB_YESNO | MB_ICONINFORMATION,
+        ) == IDYES;
+        if restart {
+            match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
+                Ok(_) => unsafe {
+                    DestroyWindow(self.hwnd);
+                },
+                Err(e) => {
+                    self.log(&format!("ERRO ao reiniciar: {e}"));
+                    msgbox(
+                        self.hwnd,
+                        "Não consegui reiniciar sozinho. Feche e abra o programa para usar a nova versão.",
+                        "Atualização",
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
+        }
     }
 
     fn handle_event(&mut self, event: Event) {
@@ -3153,63 +3226,110 @@ impl App {
                 }
                 self.end_busy();
             }
-            Event::UpdateChecked(result) => match result {
-                Ok(None) => {
-                    self.log("Você já está na versão mais recente.");
-                    msgbox(
-                        self.hwnd,
-                        &format!(
-                            "Você já está na versão mais recente ({}).",
-                            update::CURRENT_VERSION
-                        ),
-                        "Atualização",
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                    self.end_busy();
+            Event::UpdateChecked { result, automatic } => {
+                self.update_schedule.finish_check();
+                if automatic {
+                    match update::decide_auto_update(
+                        &result,
+                        !self.state.busy,
+                        self.update_schedule.installed_tag(),
+                    ) {
+                        AutoUpdateDecision::Install(release) => {
+                            self.log(&format!(
+                                "Nova versão disponível: {}. Instalando automaticamente...",
+                                release.tag
+                            ));
+                            self.install_update(release, true);
+                        }
+                        AutoUpdateDecision::WaitUntilIdle(release) => {
+                            self.log(&format!(
+                                "Nova versão disponível: {}. Será instalada automaticamente ao terminar a operação atual.",
+                                release.tag
+                            ));
+                            self.pending_auto_update = Some(release);
+                        }
+                        AutoUpdateDecision::Silent => match &result {
+                            Ok(None) => self
+                                .log("Verificação automática: já está na versão mais recente."),
+                            Ok(Some(release)) => self.log(&format!(
+                                "Verificação automática: {} já instalada, aguardando reiniciar.",
+                                release.tag
+                            )),
+                            Err(e) => self.log(&format!(
+                                "Verificação automática de atualização falhou (tenta de novo em 15 minutos): {e}"
+                            )),
+                        },
+                    }
+                } else {
+                    match result {
+                        Ok(None) => {
+                            self.log("Você já está na versão mais recente.");
+                            msgbox(
+                                self.hwnd,
+                                &format!(
+                                    "Você já está na versão mais recente ({}).",
+                                    update::CURRENT_VERSION
+                                ),
+                                "Atualização",
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                            self.end_busy();
+                        }
+                        Ok(Some(release)) => {
+                            self.log(&format!("Nova versão disponível: {}.", release.tag));
+                            let install = msgbox(
+                                self.hwnd,
+                                &format!(
+                                    "Nova versão disponível: {} (atual: {}).\n\nBaixar e instalar agora? O programa confere a integridade do arquivo antes de trocar o executável.",
+                                    release.tag,
+                                    update::CURRENT_VERSION
+                                ),
+                                "Atualização",
+                                MB_YESNO | MB_ICONQUESTION,
+                            ) == IDYES;
+                            self.end_busy();
+                            if install {
+                                self.install_update(release, false);
+                            }
+                        }
+                        Err(e) => {
+                            self.log(&format!("ERRO: {e}"));
+                            msgbox(self.hwnd, &e, "Atualização", MB_OK | MB_ICONERROR);
+                            self.end_busy();
+                        }
+                    }
                 }
-                Ok(Some(release)) => {
-                    self.log(&format!("Nova versão disponível: {}.", release.tag));
-                    let install = msgbox(
-                            self.hwnd,
-                            &format!(
-                                "Nova versão disponível: {} (atual: {}).\n\nBaixar e instalar agora? O programa confere a integridade do arquivo antes de trocar o executável.",
-                                release.tag,
-                                update::CURRENT_VERSION
-                            ),
-                            "Atualização",
-                            MB_YESNO | MB_ICONQUESTION,
-                        ) == IDYES;
+            }
+            Event::UpdateInstalled { result, automatic } => match result {
+                Ok(tag) => {
+                    self.log(&format!("Atualizado para {tag}."));
+                    self.update_schedule.mark_installed(&tag);
                     self.end_busy();
-                    if install {
-                        self.install_update(release);
+                    if automatic {
+                        self.offer_restart(&tag);
+                    } else {
+                        msgbox(
+                                self.hwnd,
+                                &format!(
+                                    "Atualizado para {tag}. Feche e abra o programa para usar a nova versão."
+                                ),
+                                "Atualização",
+                                MB_OK | MB_ICONINFORMATION,
+                            );
                     }
                 }
                 Err(e) => {
-                    self.log(&format!("ERRO: {e}"));
-                    msgbox(self.hwnd, &e, "Atualização", MB_OK | MB_ICONERROR);
-                    self.end_busy();
-                }
-            },
-            Event::UpdateInstalled(result) => {
-                match result {
-                    Ok(tag) => {
-                        self.log(&format!("Atualizado para {tag}."));
-                        msgbox(
-                            self.hwnd,
-                            &format!(
-                                "Atualizado para {tag}. Feche e abra o programa para usar a nova versão."
-                            ),
-                            "Atualização",
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    }
-                    Err(e) => {
+                    if automatic {
+                        self.log(&format!(
+                                "Atualização automática não instalada (tenta de novo em 15 minutos): {e}"
+                            ));
+                    } else {
                         self.log(&format!("ERRO: {e}"));
                         msgbox(self.hwnd, &e, "Atualização", MB_OK | MB_ICONERROR);
                     }
+                    self.end_busy();
                 }
-                self.end_busy();
-            }
+            },
             Event::Failed(e) => {
                 self.log(&format!("ERRO: {e}"));
                 set_text(self.c.auto_status, "Parado. Veja o registro.");
@@ -3220,12 +3340,21 @@ impl App {
     }
 
     fn poll_events(&mut self) {
+        if self.polling {
+            return;
+        }
+        self.polling = true;
+        // Atualização automática: ao abrir e a cada 15 minutos; versão nova
+        // instala sozinha assim que o programa ficar ocioso.
+        self.maybe_auto_check();
+        self.maybe_install_pending();
         while let Ok(event) = self.rx.try_recv() {
             self.handle_event(event);
             if self.close_after_done && !self.state.busy {
                 break;
             }
         }
+        self.polling = false;
         if self.state.busy {
             self.progress_tick = (self.progress_tick + 4) % 100;
             unsafe {
@@ -3614,6 +3743,10 @@ pub fn run() -> Result<(), String> {
             white_brush: brush(COLOR_WHITE),
             primary_buttons: Vec::new(),
             header_buttons: Vec::new(),
+            opened_at: Instant::now(),
+            update_schedule: AutoUpdateSchedule::new(),
+            pending_auto_update: None,
+            polling: false,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
         if logo_icon != 0 {

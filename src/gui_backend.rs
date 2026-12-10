@@ -18,7 +18,7 @@ use crate::gui_state::CleaningPlan;
 use crate::maintenance::{parse_status, PrinterState};
 use crate::service::{ConnKind, DeviceEntry, OperationResult};
 use crate::snmp::{self, SnmpCtrlChannel};
-use crate::update::Release;
+use crate::update::{self, Release};
 use std::ffi::OsStr;
 use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -54,9 +54,35 @@ pub enum Event {
         show_dialog: bool,
     },
     AskSecondPower(mpsc::Sender<bool>),
-    UpdateChecked(Result<Option<Release>, String>),
-    UpdateInstalled(Result<String, String>),
+    /// Resultado de verificação de atualização. `automatic` distingue a
+    /// verificação periódica (sem confirmação, silenciosa em erro) da
+    /// manual pelo botão "Buscar atualização".
+    UpdateChecked {
+        result: Result<Option<Release>, String>,
+        automatic: bool,
+    },
+    UpdateInstalled {
+        result: Result<String, String>,
+        automatic: bool,
+    },
     Failed(String),
+}
+
+/// Consulta a release mais recente no GitHub (rodar em thread separada).
+pub fn check_latest_now() -> Result<Option<Release>, String> {
+    let current = update::Version::parse(update::CURRENT_VERSION)
+        .ok_or_else(|| "versão atual inválida".to_string())?;
+    let mut client = update::SystemHttpClient;
+    update::check_latest(&mut client, &update::latest_release_api_url(), &current)
+}
+
+/// Baixa, confere o SHA-256 e instala a release (rodar em thread separada).
+/// Devolve a tag instalada; vale ao reiniciar o programa.
+pub fn install_release_now(release: &Release) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut client = update::SystemHttpClient;
+    update::download_and_install(&mut client, release, &exe)?;
+    Ok(release.tag.clone())
 }
 
 // ---------------------------------------------------------------- transporte

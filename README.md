@@ -1,4 +1,4 @@
-# Reprint — Reprint Reset 2.0.2 (Rust)
+# Reprint — Reprint Reset 2.0.3 (Rust)
 
 Port da versão C# 1.1.1 para Rust. O núcleo usa só a biblioteca padrão; a
 interface gráfica padrão no Windows usa egui/eframe (dependência só do alvo
@@ -142,13 +142,19 @@ na pasta privada do usuário (`ordens_servico.jsonl` está no `.gitignore`).
 
 ## Atualização automática
 
-O programa busca a release mais recente em
-`github.com/Kaelzin875/ReprintReset`, compara a versão, baixa
+Ao abrir e a cada 15 minutos com o programa aberto, ele busca sozinho a
+release mais recente em `github.com/Kaelzin875/ReprintReset` (em thread
+separada, sem travar a tela). Havendo versão nova e o programa ocioso —
+nenhuma operação/limpeza em andamento —, ele baixa
 `ReprintResetRust.exe` e `ReprintResetRust.exe.sha256`, confere o SHA-256 e
-só então troca o executável (o antigo vira `.old` e é apagado na próxima
-abertura). Comando manual: `ReprintResetRust atualizar` (ou
-`atualizar --verificar` para só consultar). Releases são geradas pelo
-GitHub Actions ao publicar uma tag `v*`, depois de rodar os testes.
+instala automaticamente, sem pedir confirmação (o antigo vira `.old` e é
+apagado na próxima abertura); depois avisa na tela e oferece reiniciar para
+usar a nova versão. Se estiver em operação, aguarda terminar. Erro de rede
+não mostra nada e tenta de novo no próximo ciclo. O botão **Buscar
+atualização** continua disponível, assim como o comando manual
+`ReprintResetRust atualizar` (ou `atualizar --verificar` para só consultar).
+Releases são geradas automaticamente pelo GitHub Actions ao publicar uma
+versão nova no código, depois de rodar os testes.
 
 ## Notificação no Telegram (opcional)
 

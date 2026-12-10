@@ -12,8 +12,8 @@
 
 use crate::app_ops::{append_log_file, clock_hms, data_folder, now_parts, timestamp};
 use crate::gui_backend::{
-    hide_own_console, open_file_dialog, open_folder, probe_ip, run_head_worker, search_devices,
-    Event, TargetIo,
+    check_latest_now, hide_own_console, install_release_now, open_file_dialog, open_folder,
+    probe_ip, run_head_worker, search_devices, Event, TargetIo,
 };
 use crate::gui_state::{
     counter_situation, ink_levels_guide_text, model_support_text, parse_ip, parse_u32_field,
@@ -27,7 +27,7 @@ use crate::os_store::{
     self, Customer, DeviceKind, NewDevice, NewServiceOrder, OrderStatus, Printer,
 };
 use crate::service::{self, DeviceEntry, OperationResult};
-use crate::update::{self, Release};
+use crate::update::{self, AutoUpdateDecision, AutoUpdateSchedule, Release};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin, Modal,
     RichText, ScrollArea, Shadow, Stroke, TextEdit, TextureHandle, TextureOptions, ViewportBuilder,
@@ -37,6 +37,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 // Paleta somente da logo aprovada e derivados azulados/cinza dela.
 const BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
@@ -324,6 +325,13 @@ struct App {
     cancellable: bool,
     close_after_done: bool,
     started: bool,
+    // atualização automática (ao abrir e a cada 15 minutos, sem confirmar)
+    opened_at: Instant,
+    update_schedule: AutoUpdateSchedule,
+    /// Versão nova encontrada durante uma operação: instala ao ficar ocioso.
+    pending_auto_update: Option<Release>,
+    /// Tag já instalada automaticamente, aguardando reiniciar (banner).
+    installed_update: Option<String>,
 }
 
 impl App {
@@ -410,6 +418,10 @@ impl App {
             cancellable: false,
             close_after_done: false,
             started: false,
+            opened_at: Instant::now(),
+            update_schedule: AutoUpdateSchedule::new(),
+            pending_auto_update: None,
+            installed_update: None,
         };
         // Preenche com a configuração local já salva (token mascarado).
         if let Some(config) = crate::notify::load_config(&data_folder()) {
@@ -884,30 +896,116 @@ impl App {
         self.auto_status = "Parando...".to_string();
     }
 
+    fn elapsed_secs(&self) -> u64 {
+        self.opened_at.elapsed().as_secs()
+    }
+
+    /// Botão manual "Buscar atualização": procura e, havendo versão nova,
+    /// pede confirmação no diálogo (a automática instala sem confirmar).
     fn check_update(&mut self) {
+        if !self.update_schedule.begin_check(self.elapsed_secs()) {
+            self.log("Já há uma verificação de atualização em andamento.");
+            return;
+        }
         self.log("Procurando atualização no GitHub...");
         self.spawn("Procurando atualização", false, move |tx, _cancel| {
-            let result = (|| -> Result<Option<Release>, String> {
-                let current = update::Version::parse(update::CURRENT_VERSION)
-                    .ok_or_else(|| "versão atual inválida".to_string())?;
-                let mut client = update::SystemHttpClient;
-                update::check_latest(&mut client, &update::latest_release_api_url(), &current)
-            })();
-            let _ = tx.send(Event::UpdateChecked(result));
+            let _ = tx.send(Event::UpdateChecked {
+                result: check_latest_now(),
+                automatic: false,
+            });
         });
     }
 
-    fn install_update(&mut self, release: Release) {
-        self.log(&format!("Baixando atualização {}...", release.tag));
-        self.spawn("Instalando atualização", false, move |tx, _cancel| {
-            let result = (|| -> Result<String, String> {
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                let mut client = update::SystemHttpClient;
-                update::download_and_install(&mut client, &release, &exe)?;
-                Ok(release.tag.clone())
-            })();
-            let _ = tx.send(Event::UpdateInstalled(result));
+    /// Verificação automática ao abrir e a cada 15 minutos, em thread
+    /// separada e sem marcar o programa como ocupado: não trava a tela nem
+    /// interrompe operação nenhuma. Erro/sem versão nova: só registro.
+    fn maybe_auto_check(&mut self) {
+        let now = self.elapsed_secs();
+        if !self.update_schedule.should_check(now) || !self.update_schedule.begin_check(now) {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::UpdateChecked {
+                result: check_latest_now(),
+                automatic: true,
+            });
         });
+    }
+
+    /// Instala a versão nova encontrada durante uma operação, assim que o
+    /// programa ficar ocioso e sem diálogo aguardando confirmação.
+    fn maybe_install_pending(&mut self) {
+        if self.state.busy || !self.dialogs.is_empty() {
+            return;
+        }
+        if let Some(release) = self.pending_auto_update.take() {
+            self.install_update(release, true);
+        }
+    }
+
+    fn install_update(&mut self, release: Release, automatic: bool) {
+        self.log(&format!(
+            "{} atualização {}...",
+            if automatic {
+                "Instalando automaticamente a"
+            } else {
+                "Baixando"
+            },
+            release.tag
+        ));
+        self.spawn("Instalando atualização", false, move |tx, _cancel| {
+            let _ = tx.send(Event::UpdateInstalled {
+                result: install_release_now(&release),
+                automatic,
+            });
+        });
+    }
+
+    /// Reinicia o programa já na versão instalada automaticamente. Só é
+    /// chamado pelo botão do banner, com o programa ocioso.
+    fn restart_now(&mut self, ctx: &egui::Context) {
+        match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
+            Ok(_) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Err(e) => {
+                self.log(&format!("ERRO ao reiniciar: {e}"));
+                self.dialogs.push_back(Dialog::info(
+                    "Atualização",
+                    "Não consegui reiniciar sozinho. Feche e abra o programa para usar a nova versão.",
+                ));
+            }
+        }
+    }
+
+    /// Banner da atualização automática já instalada: avisa e oferece
+    /// reiniciar agora ou depois (a nova versão vale ao reiniciar).
+    fn update_banner_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(tag) = self.installed_update.clone() else {
+            return;
+        };
+        Frame::new()
+            .fill(BLUE_SOFT)
+            .stroke(Stroke::new(1.0_f32, BLUE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Atualizado para {tag}. Reinicie o programa para usar a nova versão."
+                        ))
+                        .strong()
+                        .color(INK),
+                    );
+                    if primary_button(ui, "Reiniciar agora", !self.state.busy) {
+                        self.restart_now(ctx);
+                    }
+                    if secondary_button(ui, "Depois", true) {
+                        self.installed_update = None;
+                    }
+                });
+            });
+        ui.add_space(12.0);
     }
 
     /// Salva token/chat ID/mensagem dos campos no arquivo privado local.
@@ -1332,54 +1430,108 @@ impl App {
                 }
                 self.end_busy(ctx);
             }
-            Event::UpdateChecked(result) => match result {
-                Ok(None) => {
-                    self.log("Você já está na versão mais recente.");
-                    self.dialogs.push_back(Dialog::info(
-                        "Atualização",
-                        format!(
-                            "Você já está na versão mais recente ({}).",
-                            update::CURRENT_VERSION
-                        ),
-                    ));
-                    self.end_busy(ctx);
+            Event::UpdateChecked { result, automatic } => {
+                self.update_schedule.finish_check();
+                if automatic {
+                    // Automática: sem confirmação. Ocioso instala já; em
+                    // operação aguarda terminar; erro/sem novidade, silêncio
+                    // (só registro discreto, tenta no próximo ciclo).
+                    let can_install_now = !self.state.busy && self.dialogs.is_empty();
+                    match update::decide_auto_update(
+                        &result,
+                        can_install_now,
+                        self.update_schedule.installed_tag(),
+                    ) {
+                        AutoUpdateDecision::Install(release) => {
+                            self.log(&format!(
+                                "Nova versão disponível: {}. Instalando automaticamente...",
+                                release.tag
+                            ));
+                            self.install_update(release, true);
+                        }
+                        AutoUpdateDecision::WaitUntilIdle(release) => {
+                            self.log(&format!(
+                                "Nova versão disponível: {}. Será instalada automaticamente ao terminar a operação atual.",
+                                release.tag
+                            ));
+                            self.pending_auto_update = Some(release);
+                        }
+                        AutoUpdateDecision::Silent => match &result {
+                            Ok(None) => self
+                                .log("Verificação automática: já está na versão mais recente."),
+                            Ok(Some(release)) => self.log(&format!(
+                                "Verificação automática: {} já instalada, aguardando reiniciar.",
+                                release.tag
+                            )),
+                            Err(e) => self.log(&format!(
+                                "Verificação automática de atualização falhou (tenta de novo em 15 minutos): {e}"
+                            )),
+                        },
+                    }
+                } else {
+                    match result {
+                        Ok(None) => {
+                            self.log("Você já está na versão mais recente.");
+                            self.dialogs.push_back(Dialog::info(
+                                "Atualização",
+                                format!(
+                                    "Você já está na versão mais recente ({}).",
+                                    update::CURRENT_VERSION
+                                ),
+                            ));
+                            self.end_busy(ctx);
+                        }
+                        Ok(Some(release)) => {
+                            self.log(&format!("Nova versão disponível: {}.", release.tag));
+                            let text = format!(
+                                "Nova versão disponível: {} (atual: {}).\n\nBaixar e instalar agora? O programa confere a integridade do arquivo antes de trocar o executável.",
+                                release.tag,
+                                update::CURRENT_VERSION
+                            );
+                            self.end_busy(ctx);
+                            self.dialogs.push_back(Dialog {
+                                title: "Atualização".to_string(),
+                                text,
+                                kind: DialogKind::Update(release),
+                                confirm_label: "Atualizar agora".to_string(),
+                                cancel_label: Some("Depois".to_string()),
+                            });
+                        }
+                        Err(e) => {
+                            self.log(&format!("ERRO: {e}"));
+                            self.dialogs.push_back(Dialog::info("Atualização", e));
+                            self.end_busy(ctx);
+                        }
+                    }
                 }
-                Ok(Some(release)) => {
-                    self.log(&format!("Nova versão disponível: {}.", release.tag));
-                    let text = format!(
-                        "Nova versão disponível: {} (atual: {}).\n\nBaixar e instalar agora? O programa confere a integridade do arquivo antes de trocar o executável.",
-                        release.tag,
-                        update::CURRENT_VERSION
-                    );
-                    self.end_busy(ctx);
-                    self.dialogs.push_back(Dialog {
-                        title: "Atualização".to_string(),
-                        text,
-                        kind: DialogKind::Update(release),
-                        confirm_label: "Baixar e instalar".to_string(),
-                        cancel_label: Some("Agora não".to_string()),
-                    });
-                }
-                Err(e) => {
-                    self.log(&format!("ERRO: {e}"));
-                    self.dialogs.push_back(Dialog::info("Atualização", e));
-                    self.end_busy(ctx);
-                }
-            },
-            Event::UpdateInstalled(result) => {
+            }
+            Event::UpdateInstalled { result, automatic } => {
                 match result {
                     Ok(tag) => {
                         self.log(&format!("Atualizado para {tag}."));
-                        self.dialogs.push_back(Dialog::info(
-                            "Atualização",
-                            format!(
-                                "Atualizado para {tag}. Feche e abra o programa para usar a nova versão."
-                            ),
-                        ));
+                        self.update_schedule.mark_installed(&tag);
+                        if automatic {
+                            // Banner com "Reiniciar agora"/"Depois".
+                            self.installed_update = Some(tag);
+                        } else {
+                            self.dialogs.push_back(Dialog::info(
+                                "Atualização",
+                                format!(
+                                    "Atualizado para {tag}. Feche e abra o programa para usar a nova versão."
+                                ),
+                            ));
+                        }
                     }
                     Err(e) => {
-                        self.log(&format!("ERRO: {e}"));
-                        self.dialogs.push_back(Dialog::info("Atualização", e));
+                        if automatic {
+                            // Silêncio na tela; tenta de novo no próximo ciclo.
+                            self.log(&format!(
+                                "Atualização automática não instalada (tenta de novo em 15 minutos): {e}"
+                            ));
+                        } else {
+                            self.log(&format!("ERRO: {e}"));
+                            self.dialogs.push_back(Dialog::info("Atualização", e));
+                        }
                     }
                 }
                 self.end_busy(ctx);
@@ -1482,7 +1634,7 @@ impl App {
                 }
                 DialogKind::Update(release) => {
                     if confirmed {
-                        self.install_update(release);
+                        self.install_update(release, false);
                     }
                 }
                 DialogKind::CloseWhileBusy => {
@@ -2179,6 +2331,10 @@ impl eframe::App for App {
             self.started = true;
             self.search();
         }
+        // Atualização automática: ao abrir e a cada 15 minutos, em thread
+        // separada; versão nova instala sozinha quando ocioso.
+        self.maybe_auto_check();
+        self.maybe_install_pending();
         if ctx.input(|i| i.viewport().close_requested())
             && self.state.busy
             && !self.close_after_done
@@ -2221,6 +2377,7 @@ impl eframe::App for App {
                 ScrollArea::vertical()
                     .id_salt("main-scroll")
                     .show(ui, |ui| {
+                        self.update_banner_ui(ui, ctx);
                         self.guided_ui(ui);
                         ui.add_space(12.0);
                         self.printer_ui(ui);

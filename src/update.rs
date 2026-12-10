@@ -174,6 +174,99 @@ pub fn check_latest(
     }
 }
 
+/// Intervalo da verificação automática enquanto o programa fica aberto.
+pub const AUTO_CHECK_INTERVAL_SECS: u64 = 15 * 60;
+
+/// Agendamento da atualização automática, com relógio injetado (segundos
+/// monotônicos desde a abertura) para poder testar sem esperar de verdade.
+///
+/// Regras: a primeira verificação é devida já na abertura; depois, uma a
+/// cada [`AUTO_CHECK_INTERVAL_SECS`] contados do início da anterior; nunca
+/// duas ao mesmo tempo. Versão nova é instalada sozinha, sem confirmação,
+/// assim que o programa estiver ocioso. A versão já instalada nesta sessão
+/// (aguardando reiniciar) não é instalada de novo; uma ainda mais nova, sim.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoUpdateSchedule {
+    last_started_secs: Option<u64>,
+    checking: bool,
+    installed_tag: Option<String>,
+}
+
+impl AutoUpdateSchedule {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Já é hora de verificar automaticamente?
+    pub fn should_check(&self, now_secs: u64) -> bool {
+        if self.checking {
+            return false;
+        }
+        match self.last_started_secs {
+            None => true,
+            Some(last) => now_secs >= last.saturating_add(AUTO_CHECK_INTERVAL_SECS),
+        }
+    }
+
+    pub fn is_checking(&self) -> bool {
+        self.checking
+    }
+
+    /// Marca o início de uma verificação (automática ou manual). Devolve
+    /// `false`, sem marcar nada, se já houver uma em andamento. Uma
+    /// verificação manual também reinicia a contagem dos 15 minutos.
+    pub fn begin_check(&mut self, now_secs: u64) -> bool {
+        if self.checking {
+            return false;
+        }
+        self.checking = true;
+        self.last_started_secs = Some(now_secs);
+        true
+    }
+
+    pub fn finish_check(&mut self) {
+        self.checking = false;
+    }
+
+    /// Registra a versão instalada automaticamente nesta sessão, para não
+    /// baixá-la de novo no próximo ciclo enquanto aguarda reiniciar.
+    pub fn mark_installed(&mut self, tag: &str) {
+        self.installed_tag = Some(tag.to_string());
+    }
+
+    pub fn installed_tag(&self) -> Option<&str> {
+        self.installed_tag.as_deref()
+    }
+}
+
+/// O que fazer com o resultado de uma verificação automática: silêncio
+/// (sem versão nova, erro de rede — tenta no próximo ciclo — ou versão já
+/// instalada aguardando reiniciar), instalar agora (programa ocioso) ou
+/// aguardar o programa ficar ocioso para instalar sem confirmação.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoUpdateDecision {
+    Silent,
+    Install(Release),
+    WaitUntilIdle(Release),
+}
+
+pub fn decide_auto_update(
+    result: &Result<Option<Release>, String>,
+    can_install_now: bool,
+    installed_tag: Option<&str>,
+) -> AutoUpdateDecision {
+    match result {
+        Ok(Some(release)) if installed_tag != Some(release.tag.as_str()) => {
+            if can_install_now {
+                AutoUpdateDecision::Install(release.clone())
+            } else {
+                AutoUpdateDecision::WaitUntilIdle(release.clone())
+            }
+        }
+        _ => AutoUpdateDecision::Silent,
+    }
+}
+
 /// Baixa, confere o SHA-256 e troca o executável. Devolve o caminho do antigo.
 pub fn download_and_install(
     client: &mut dyn HttpClient,
