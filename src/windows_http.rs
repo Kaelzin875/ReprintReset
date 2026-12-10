@@ -101,7 +101,7 @@ pub fn get_conditional(
 ) -> Result<crate::update::HttpResponse, String> {
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match request_once("GET", url, None, None, etag) {
+        match request_once("GET", url, None, None, etag, None, false) {
             Ok(response) => return Ok(response),
             Err(e) => {
                 if e.final_message {
@@ -135,7 +135,7 @@ pub fn request(
     // só pioraria o limite; a próxima tentativa é no ciclo seguinte.
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match request_once(method, url, body, content_type, None) {
+        match request_once(method, url, body, content_type, None, None, false) {
             Ok(response) => return Ok(response.body),
             Err(e) => {
                 if e.final_message {
@@ -153,6 +153,38 @@ pub fn request(
     Err(format!(
         "requisição HTTPS falhou ({last_err}). Confira a internet e tente de novo."
     ))
+}
+
+/// Requisição HTTPS com cabeçalhos extras (ex.: Supabase), devolvendo
+/// status e corpo também em erro HTTP para o chamador decidir (401 = renovar
+/// sessão). Uma tentativa só: quem chama decide se repete. Os cabeçalhos
+/// extras nunca são incluídos em mensagens de erro.
+pub fn request_with_headers(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+    extra_headers: &str,
+) -> Result<crate::update::HttpResponse, String> {
+    request_once(
+        method,
+        url,
+        body,
+        content_type,
+        None,
+        Some(extra_headers),
+        true,
+    )
+    .map_err(|e| {
+        if e.final_message {
+            e.message
+        } else {
+            format!(
+                "requisição HTTPS falhou ({}). Confira a internet e tente de novo.",
+                e.message
+            )
+        }
+    })
 }
 
 struct RequestError {
@@ -177,6 +209,8 @@ fn request_once(
     body: Option<&str>,
     content_type: Option<&str>,
     etag: Option<&str>,
+    extra_headers: Option<&str>,
+    allow_error_status: bool,
 ) -> Result<crate::update::HttpResponse, RequestError> {
     let rest = url
         .strip_prefix("https://")
@@ -249,11 +283,17 @@ fn request_once(
         );
         // User-Agent explícito no cabeçalho (a API do GitHub exige e
         // responde 403 sem ele), Accept próprio na API e */* nos assets.
-        let headers = wide(&crate::update::build_http_headers_conditional(
-            host,
-            content_type,
-            etag,
-        ));
+        let mut header_text =
+            crate::update::build_http_headers_conditional(host, content_type, etag);
+        if let Some(extra) = extra_headers {
+            if !extra.is_empty() {
+                header_text.push_str(extra);
+                if !header_text.ends_with("\r\n") {
+                    header_text.push_str("\r\n");
+                }
+            }
+        }
+        let headers = wide(&header_text);
         let body_bytes = body.unwrap_or("").as_bytes();
         if WinHttpSendRequest(
             request.0,
@@ -304,7 +344,7 @@ fn request_once(
                 body: Vec::new(),
             });
         }
-        if !(200..300).contains(&status) {
+        if !(200..300).contains(&status) && !allow_error_status {
             // Lê um pedaço do corpo só para reconhecer limite de consultas
             // do GitHub; o corpo nunca é mostrado ao usuário.
             let retry_after = query_custom_header(request.0, "Retry-After")

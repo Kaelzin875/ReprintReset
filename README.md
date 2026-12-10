@@ -62,8 +62,8 @@ Windows). Licença AGPL-3.0-or-later.
   `prtGeneralSerialNumber` via SNMP. O serial não é gravado no registro nem
   nos backups por padrão (a string IEEE 1284 é salva com o serial oculto).
 - OS (ordens de serviço) em banco local privado
-  (`Documentos\Reprint Reset\ordens_servico.jsonl`, JSONL append-only, sem
-  nuvem): cliente com nome bem visível e data automática, cliente 1—N
+  (`Documentos\Reprint Reset\ordens_servico.jsonl`, JSONL append-only,
+  fonte offline): cliente com nome bem visível e data automática, cliente 1—N
   dispositivos (impressora pelo serial; computador/outro por código gerado
   `DEV-000001` com contador persistente que nunca repete, associado ao
   cliente e à descrição), OS ligada a cliente+dispositivo com defeito,
@@ -77,7 +77,13 @@ Windows). Licença AGPL-3.0-or-later.
   receber/vencido; sem número de série nem observações) — é esse arquivo
   privado, também gerado pelo botão **Exportar finanças** ou pelo comando
   `exportar-financas`, que alimenta o espaço de finanças no celular quando
-  enviado ao Muse/WhatsApp. Nunca publicar esse arquivo. Ao selecionar a
+  enviado ao Muse/WhatsApp. Nunca publicar esse arquivo. Sincronização
+  opcional com o Supabase da Reprint: na aba OS, entrar uma vez com o
+  usuário criado em Authentication (a senha não fica gravada; só a sessão
+  privada local) e o programa faz upsert das OS ao abrir, salvar e
+  atualizar cobrança, sem depender de internet para salvar localmente. O
+  app usa apenas a publishable key + RLS; secret key/service_role nunca
+  entra no programa nem no repositório. Ao selecionar a
   impressora, o botão
   Cadastrar cliente/OS preenche serial/modelo e, se o serial já for
   conhecido, mostra cliente, histórico e estatísticas de retorno (OS
@@ -116,8 +122,9 @@ funções falham com erro de rede tratado, sem travar o programa.
 - Nem todo modelo informa o número de série por IEEE 1284/USB/SNMP; quando
   não informa, a tela mostra "não informado". A leitura pelo devnode pai USB
   ainda precisa de validação na L355/L455 reais.
-- O banco de OS é local e de um único computador (sem sincronização
-  automática/nuvem): a ponte com o celular é o arquivo exportado
+- O banco de OS continua local/offline; a nuvem (Supabase) é uma cópia
+  sincronizada quando há login e internet, e o arquivo exportado segue
+  como ponte manual com o celular
   `financas_reprint.json`, enviado manualmente ao Muse/WhatsApp. Faça backup
   da pasta `Documentos\Reprint Reset` para não perder o histórico.
 

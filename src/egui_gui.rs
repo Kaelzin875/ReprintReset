@@ -320,6 +320,9 @@ struct App {
     os_results: String,
     os_stats: String,
     os_stats_key: (String, String, String, String),
+    supabase_email: String,
+    supabase_password: String,
+    supabase_status: String,
     // registro / progresso
     log_lines: Vec<String>,
     status: String,
@@ -424,6 +427,9 @@ impl App {
             os_results: String::new(),
             os_stats: String::new(),
             os_stats_key: Default::default(),
+            supabase_email: String::new(),
+            supabase_password: String::new(),
+            supabase_status: String::new(),
             log_lines: Vec::new(),
             status: "Pronto.".to_string(),
             progress_text: String::new(),
@@ -450,6 +456,10 @@ impl App {
                 app.notify_message = config.telegram_message;
             }
         }
+        if let Some(info) = crate::supabase::session_info(&data_folder()) {
+            app.supabase_email = info.email;
+        }
+        app.supabase_status = app.supabase_status_text();
         app.log(&format!(
             "Base de modelos: {} modelos conhecidos, {} com reset disponível.",
             modeldb::count(),
@@ -1415,6 +1425,7 @@ impl App {
                 self.os_paid.clear();
                 self.os_due_date.clear();
                 self.os_notes.clear();
+                self.supabase_auto_sync();
                 self.os_history();
             }
             Err(e) => self.dialogs.push_back(Dialog::info("OS", e)),
@@ -1468,6 +1479,7 @@ impl App {
                         }
                     ),
                 ));
+                self.supabase_auto_sync();
                 self.os_search_text = order.number.to_string();
                 self.os_search();
             }
@@ -1475,6 +1487,105 @@ impl App {
         }
         self.os_stats_key = Default::default();
         self.refresh_os_panel();
+    }
+
+    fn supabase_status_text(&self) -> String {
+        match crate::supabase::session_info(&data_folder()) {
+            Some(info) if info.last_sync_at.is_empty() => {
+                format!("Conectado como {}. Ainda não sincronizou.", info.email)
+            }
+            Some(info) => format!(
+                "Conectado como {}. Última sincronização: {}.",
+                info.email, info.last_sync_at
+            ),
+            None => {
+                "Não conectado. Entre uma vez para sincronizar as OS automaticamente.".to_string()
+            }
+        }
+    }
+
+    /// Sincronização automática em segundo plano (ao abrir, salvar OS e
+    /// atualizar cobrança). Sem login, não faz nada; com erro, só registra
+    /// e a próxima tentativa reenvia tudo (upsert idempotente).
+    fn supabase_auto_sync(&mut self) {
+        if crate::supabase::session_info(&data_folder()).is_none() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let synced_at = self.os_today_text();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                crate::supabase::sync_if_configured(&data_folder(), &synced_at)
+            });
+            let message = match result {
+                Ok(Ok(Some(report))) => Some(format!(
+                    "Supabase sincronizado: {} OS de {}.",
+                    report.orders, report.email
+                )),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => Some(format!("Sincronização com o Supabase pendente: {e}")),
+                Err(_) => Some(
+                    "Sincronização com o Supabase pendente: falha interna; tenta de novo depois."
+                        .to_string(),
+                ),
+            };
+            if let Some(message) = message {
+                let _ = tx.send(Event::Log(message));
+            }
+        });
+    }
+
+    fn supabase_login(&mut self) {
+        let email = self.supabase_email.clone();
+        let password = std::mem::take(&mut self.supabase_password);
+        let synced_at = self.os_today_text();
+        self.spawn("Entrando no Supabase", false, move |tx, _cancel| {
+            let result = crate::supabase::login_and_sync(
+                &data_folder(),
+                &email,
+                &password,
+                &synced_at,
+            );
+            let (text, ok) = match result {
+                Ok(report) => (
+                    format!(
+                        "Supabase conectado como {}. {} OS sincronizada(s). A partir de agora, salvar ou atualizar uma OS sincroniza sozinho.",
+                        report.email, report.orders
+                    ),
+                    true,
+                ),
+                Err(e) => (e, false),
+            };
+            let _ = tx.send(Event::Message {
+                title: "Supabase".to_string(),
+                text,
+                ok,
+                show_dialog: true,
+            });
+        });
+    }
+
+    fn supabase_sync_now(&mut self) {
+        let synced_at = self.os_today_text();
+        self.spawn("Sincronizando com o Supabase", false, move |tx, _cancel| {
+            let result = crate::supabase::sync_now(&data_folder(), &synced_at);
+            let (text, ok) = match result {
+                Ok(report) => (
+                    format!(
+                        "Supabase sincronizado: {} OS de {}.",
+                        report.orders, report.email
+                    ),
+                    true,
+                ),
+                Err(e) => (e, false),
+            };
+            let _ = tx.send(Event::Message {
+                title: "Supabase".to_string(),
+                text,
+                ok,
+                show_dialog: true,
+            });
+        });
     }
 
     /// Gera `financas_reprint.json` para enviar ao Muse/WhatsApp e alimentar
@@ -1623,6 +1734,9 @@ impl App {
                 self.auto_status = text.clone();
                 if title == "Restaurar" {
                     self.clear_counters();
+                }
+                if title == "Supabase" {
+                    self.supabase_status = self.supabase_status_text();
                 }
                 if show_dialog {
                     self.dialogs.push_back(Dialog::info(title, text));
@@ -2568,6 +2682,37 @@ impl App {
                 .small()
                 .color(MUTED),
         );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("Sincronização com o Supabase:").strong());
+        ui.label(RichText::new(&self.supabase_status).small().color(MUTED));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("E-mail:");
+            field(ui, &mut self.supabase_email, 220.0, !busy);
+            ui.label("Senha:");
+            ui.add_enabled(
+                !busy,
+                TextEdit::singleline(&mut self.supabase_password)
+                    .password(true)
+                    .desired_width(160.0)
+                    .margin(Margin::symmetric(10, 7)),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(ui, "Entrar e sincronizar", !busy) {
+                self.supabase_login();
+            }
+            if secondary_button(ui, "Sincronizar agora", !busy) {
+                self.supabase_sync_now();
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Use o usuário criado em Authentication no Supabase. A senha não fica gravada; depois do primeiro login, salvar ou atualizar uma OS sincroniza sozinho.",
+            )
+            .small()
+            .color(MUTED),
+        );
     }
 
     fn registro_ui(&mut self, ui: &mut egui::Ui) {
@@ -2602,6 +2747,7 @@ impl eframe::App for App {
         if !self.started {
             self.started = true;
             self.search();
+            self.supabase_auto_sync();
         }
         // Atualização automática: ao abrir e a cada 15 minutos, em thread
         // separada; versão nova instala sozinha quando ocioso.

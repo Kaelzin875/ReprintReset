@@ -233,6 +233,14 @@ fn run(args: &[String]) -> Result<(), String> {
         "teste-bicos" => nozzle_command(rest),
         "limpar" => clean_command(rest),
         "atualizar" => update_command(rest),
+        "sincronizar-supabase" => {
+            let report = reprint_reset::supabase::sync_now(&data_folder(), &timestamp())?;
+            println!(
+                "Supabase sincronizado: {} OS de {}.",
+                report.orders, report.email
+            );
+            Ok(())
+        }
         "exportar-financas" => {
             let p = now_parts();
             let today = format!("{:04}-{:02}-{:02}", p.year, p.month, p.day);
@@ -264,6 +272,7 @@ fn print_help() {
          bytes teste|limpeza [forca]     mostra os bytes do comando (diagnóstico)\n  \
          atualizar [--verificar]         busca atualização no GitHub e instala\n  \
          exportar-financas               gera financas_reprint.json das OS (privado)\n  \
+         sincronizar-supabase            sincroniza as OS com o Supabase (login já feito na GUI)\n  \
          gui-win32                       abre a interface gráfica antiga (Win32)\n\n\
          Troque --ip X por --usb no Windows para usar o cabo. \
          Power cleaning exige também --conferi-tanques-e-almofada.",

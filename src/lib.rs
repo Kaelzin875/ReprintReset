@@ -30,6 +30,7 @@ pub mod os_store;
 pub mod service;
 pub mod snmp;
 pub mod startup;
+pub mod supabase;
 pub mod update;
 #[cfg(windows)]
 pub mod windows_discovery;

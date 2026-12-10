@@ -2831,6 +2831,7 @@ impl App {
                 set_text(self.c.os_paid, "");
                 set_text(self.c.os_due_date, "");
                 set_text(self.c.os_notes, "");
+                self.supabase_auto_sync();
                 self.os_history();
             }
             Err(e) => {
@@ -2888,6 +2889,7 @@ impl App {
                     "Finanças",
                     MB_OK | MB_ICONINFORMATION,
                 );
+                self.supabase_auto_sync();
                 set_text(self.c.os_search_text, &order.number.to_string());
                 self.os_search();
             }
@@ -2896,6 +2898,37 @@ impl App {
             }
         }
         self.refresh_os_panel();
+    }
+
+    /// Sincronização automática com o Supabase em segundo plano, se já
+    /// houver login salvo (feito na interface moderna). Sem login, não faz
+    /// nada; erro só vai para o registro e a próxima tentativa reenvia tudo.
+    fn supabase_auto_sync(&mut self) {
+        if crate::supabase::session_info(&data_folder()).is_none() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let synced_at = self.os_today_text();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                crate::supabase::sync_if_configured(&data_folder(), &synced_at)
+            });
+            let message = match result {
+                Ok(Ok(Some(report))) => Some(format!(
+                    "Supabase sincronizado: {} OS de {}.",
+                    report.orders, report.email
+                )),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => Some(format!("Sincronização com o Supabase pendente: {e}")),
+                Err(_) => Some(
+                    "Sincronização com o Supabase pendente: falha interna; tenta de novo depois."
+                        .to_string(),
+                ),
+            };
+            if let Some(message) = message {
+                let _ = tx.send(Event::Log(message));
+            }
+        });
     }
 
     fn os_export_finance(&mut self) {
@@ -4087,6 +4120,7 @@ pub fn run() -> Result<(), String> {
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         app.search();
+        app.supabase_auto_sync();
         let mut msg = Msg {
             hwnd: 0,
             message: 0,
