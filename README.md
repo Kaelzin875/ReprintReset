@@ -1,4 +1,4 @@
-# Reprint — Reprint Reset 2.0.3 (Rust)
+# Reprint — Reprint Reset 2.0.4 (Rust)
 
 Port da versão C# 1.1.1 para Rust. O núcleo usa só a biblioteca padrão; a
 interface gráfica padrão no Windows usa egui/eframe (dependência só do alvo
@@ -148,7 +148,10 @@ separada, sem travar a tela). Havendo versão nova e o programa ocioso —
 nenhuma operação/limpeza em andamento —, ele baixa
 `ReprintResetRust.exe` e `ReprintResetRust.exe.sha256`, confere o SHA-256 e
 instala automaticamente, sem pedir confirmação (o antigo vira `.old` e é
-apagado na próxima abertura); depois avisa na tela e oferece reiniciar para
+apagado na próxima abertura); depois reinicia sozinho, sem pedir
+confirmação, assim que o programa estiver ocioso (nunca no meio de uma
+operação nem com diálogo de segurança aberto; formulário de OS não salvo é
+preservado em arquivo local e restaurado ao reabrir) para
 usar a nova versão. Se estiver em operação, aguarda terminar. Erro de rede
 não mostra nada e tenta de novo no próximo ciclo. O botão **Buscar
 atualização** continua disponível, assim como o comando manual

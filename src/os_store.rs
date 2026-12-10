@@ -17,6 +17,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const OS_FILE_NAME: &str = "ordens_servico.jsonl";
+/// Rascunho temporário do formulário de OS, só para atravessar o reinício
+/// automático após atualização; fica na pasta privada de dados.
+pub const OS_DRAFT_FILE_NAME: &str = "os_rascunho.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Customer {
@@ -30,8 +33,9 @@ pub struct Printer {
     pub model: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
+    #[default]
     Impressora,
     Computador,
     Outro,
@@ -76,8 +80,9 @@ pub struct NewDevice {
     pub code: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum OrderStatus {
+    #[default]
     Aberta,
     Concluida,
     Entregue,
@@ -719,6 +724,105 @@ pub fn format_orders(orders: &[&ServiceOrder]) -> String {
         .map(|order| format_order(order))
         .collect::<Vec<_>>()
         .join("\r\n----------------------------------------\r\n")
+}
+
+/// Texto do formulário de OS ainda não salvo, preservado antes do reinício
+/// automático pós-atualização e restaurado ao reabrir o programa.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OsDraft {
+    pub customer: String,
+    pub phone: String,
+    pub kind: DeviceKind,
+    pub code: String,
+    pub serial: String,
+    pub description: String,
+    pub defect: String,
+    pub service: String,
+    pub value: String,
+    pub status: OrderStatus,
+    pub notes: String,
+    pub search: String,
+}
+
+impl OsDraft {
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.customer,
+            &self.phone,
+            &self.code,
+            &self.serial,
+            &self.description,
+            &self.defect,
+            &self.service,
+            &self.value,
+            &self.notes,
+            &self.search,
+        ]
+        .iter()
+        .all(|s| s.trim().is_empty())
+    }
+}
+
+pub fn draft_path(folder: &Path) -> PathBuf {
+    folder.join(OS_DRAFT_FILE_NAME)
+}
+
+/// Grava o rascunho de forma atômica (temporário + rename + sync), para o
+/// reinício nunca encontrar arquivo pela metade.
+pub fn save_draft(folder: &Path, draft: &OsDraft) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let line = format!(
+        "{{\"tipo\":\"rascunho_os\",\"cliente_nome\":{},\"cliente_telefone\":{},\"dispositivo_tipo\":{},\"dispositivo_codigo\":{},\"dispositivo_serial\":{},\"dispositivo_descricao\":{},\"defeito\":{},\"servico\":{},\"valor\":{},\"status\":{},\"observacoes\":{},\"busca\":{}}}",
+        json_string(&draft.customer),
+        json_string(&draft.phone),
+        json_string(draft.kind.as_str()),
+        json_string(&draft.code),
+        json_string(&draft.serial),
+        json_string(&draft.description),
+        json_string(&draft.defect),
+        json_string(&draft.service),
+        json_string(&draft.value),
+        json_string(draft.status.as_str()),
+        json_string(&draft.notes),
+        json_string(&draft.search),
+    );
+    let tmp = folder.join("os_rascunho.json.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, draft_path(folder))
+}
+
+/// Lê e apaga o rascunho (uso único, na reabertura). Ausente/corrompido: None.
+pub fn take_draft(folder: &Path) -> Option<OsDraft> {
+    let path = draft_path(folder);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let fields = parse_json_object(text.trim())?;
+    if fields.get("tipo").map(String::as_str) != Some("rascunho_os") {
+        return None;
+    }
+    let get = |k: &str| fields.get(k).cloned().unwrap_or_default();
+    Some(OsDraft {
+        customer: get("cliente_nome"),
+        phone: get("cliente_telefone"),
+        kind: DeviceKind::parse(&get("dispositivo_tipo")),
+        code: get("dispositivo_codigo"),
+        serial: get("dispositivo_serial"),
+        description: get("dispositivo_descricao"),
+        defect: get("defeito"),
+        service: get("servico"),
+        value: get("valor"),
+        status: OrderStatus::parse(&get("status")),
+        notes: get("observacoes"),
+        search: get("busca"),
+    })
+}
+
+pub fn clear_draft(folder: &Path) {
+    let _ = std::fs::remove_file(draft_path(folder));
 }
 
 // ------------------------------------------------------------- JSONL próprio

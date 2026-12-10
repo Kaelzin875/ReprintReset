@@ -267,6 +267,33 @@ pub fn decide_auto_update(
     }
 }
 
+/// O que fazer depois de instalar a atualização: reiniciar sozinho, sem
+/// pedir confirmação e de forma discreta, ou aguardar. Nunca reinicia no
+/// meio de operação/limpeza nem com diálogo de segurança aberto. Formulário
+/// de OS não salvo não bloqueia se o rascunho já foi preservado em arquivo
+/// local (restaurado ao reabrir); se não deu para preservar, aguarda.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartDecision {
+    RestartNow,
+    WaitUntilIdle,
+    WaitForUnsavedForm,
+}
+
+pub fn decide_restart(
+    busy: bool,
+    dialog_open: bool,
+    unsaved_form: bool,
+    draft_preserved: bool,
+) -> RestartDecision {
+    if busy || dialog_open {
+        RestartDecision::WaitUntilIdle
+    } else if unsaved_form && !draft_preserved {
+        RestartDecision::WaitForUnsavedForm
+    } else {
+        RestartDecision::RestartNow
+    }
+}
+
 /// Baixa, confere o SHA-256 e troca o executável. Devolve o caminho do antigo.
 pub fn download_and_install(
     client: &mut dyn HttpClient,

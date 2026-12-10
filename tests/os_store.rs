@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use reprint_reset::os_store::{
     append_order, device_by_serial, format_money, history_by_device_code, history_by_serial, load,
-    parse_money_cents, register_customer_device, return_stats, search_orders, store_path, Customer,
-    DeviceKind, NewDevice, NewServiceOrder, OrderStatus, Printer,
+    parse_money_cents, register_customer_device, return_stats, save_draft, search_orders,
+    store_path, take_draft, Customer, DeviceKind, NewDevice, NewServiceOrder, OrderStatus, OsDraft,
+    Printer,
 };
 use std::path::PathBuf;
 
@@ -218,5 +219,31 @@ fn estatisticas_de_retorno_cliente_e_dispositivo() {
     let none = return_stats(&db, "Novo Cliente", "", "", "SEM12345");
     assert_eq!(none.customer_orders, 0);
     assert_eq!(none.device_orders, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rascunho_de_os_atravessa_o_reinicio_e_e_apagado() {
+    let dir = temp_dir("rascunho");
+    let draft = OsDraft {
+        customer: "Cliente \"Teste\"".into(),
+        phone: "91999990000".into(),
+        kind: DeviceKind::Computador,
+        code: "DEV-000007".into(),
+        serial: String::new(),
+        description: "Notebook".into(),
+        defect: "Não liga\nsegunda linha".into(),
+        service: String::new(),
+        value: "150,00".into(),
+        status: OrderStatus::Concluida,
+        notes: "Obs. 😀".into(),
+        search: String::new(),
+    };
+    assert!(!draft.is_empty());
+    save_draft(&dir, &draft).unwrap();
+    assert_eq!(take_draft(&dir), Some(draft));
+    // Uso único: segunda leitura não encontra mais o arquivo.
+    assert_eq!(take_draft(&dir), None);
+    assert!(OsDraft::default().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

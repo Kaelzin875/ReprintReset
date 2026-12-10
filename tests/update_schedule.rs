@@ -3,8 +3,8 @@
 //! de instalar sozinho, com relógio simulado (segundos injetados).
 
 use reprint_reset::update::{
-    decide_auto_update, AutoUpdateDecision, AutoUpdateSchedule, Release, Version,
-    AUTO_CHECK_INTERVAL_SECS,
+    decide_auto_update, decide_restart, AutoUpdateDecision, AutoUpdateSchedule, Release,
+    RestartDecision, Version, AUTO_CHECK_INTERVAL_SECS,
 };
 
 fn release(tag: &str) -> Release {
@@ -99,5 +99,44 @@ fn nao_reinstala_versao_ja_instalada_aguardando_reiniciar() {
     assert_eq!(
         decide_auto_update(&Ok(Some(mais_nova.clone())), true, schedule.installed_tag()),
         AutoUpdateDecision::Install(mais_nova)
+    );
+}
+
+#[test]
+fn reinicia_sozinho_quando_ocioso() {
+    // Ocioso, sem diálogo e sem formulário pendente: reinicia sem confirmar.
+    assert_eq!(
+        decide_restart(false, false, false, false),
+        RestartDecision::RestartNow
+    );
+    // Formulário de OS não salvo, mas rascunho preservado: reinicia e restaura.
+    assert_eq!(
+        decide_restart(false, false, true, true),
+        RestartDecision::RestartNow
+    );
+}
+
+#[test]
+fn nao_reinicia_em_operacao_nem_com_dialogo() {
+    assert_eq!(
+        decide_restart(true, false, false, false),
+        RestartDecision::WaitUntilIdle
+    );
+    assert_eq!(
+        decide_restart(false, true, false, false),
+        RestartDecision::WaitUntilIdle
+    );
+    // Nem com rascunho preservado durante a limpeza.
+    assert_eq!(
+        decide_restart(true, false, true, true),
+        RestartDecision::WaitUntilIdle
+    );
+}
+
+#[test]
+fn nao_reinicia_perdendo_formulario_nao_preservado() {
+    assert_eq!(
+        decide_restart(false, false, true, false),
+        RestartDecision::WaitForUnsavedForm
     );
 }

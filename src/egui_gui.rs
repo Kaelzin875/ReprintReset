@@ -27,7 +27,7 @@ use crate::os_store::{
     self, Customer, DeviceKind, NewDevice, NewServiceOrder, OrderStatus, Printer,
 };
 use crate::service::{self, DeviceEntry, OperationResult};
-use crate::update::{self, AutoUpdateDecision, AutoUpdateSchedule, Release};
+use crate::update::{self, AutoUpdateDecision, AutoUpdateSchedule, Release, RestartDecision};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin, Modal,
     RichText, ScrollArea, Shadow, Stroke, TextEdit, TextureHandle, TextureOptions, ViewportBuilder,
@@ -330,8 +330,10 @@ struct App {
     update_schedule: AutoUpdateSchedule,
     /// Versão nova encontrada durante uma operação: instala ao ficar ocioso.
     pending_auto_update: Option<Release>,
-    /// Tag já instalada automaticamente, aguardando reiniciar (banner).
+    /// Tag já instalada, aguardando ficar ocioso para reiniciar sozinho.
     installed_update: Option<String>,
+    /// Reinício automático falhou/preservação falhou: não repetir a cada quadro.
+    update_restart_blocked: bool,
 }
 
 impl App {
@@ -422,6 +424,7 @@ impl App {
             update_schedule: AutoUpdateSchedule::new(),
             pending_auto_update: None,
             installed_update: None,
+            update_restart_blocked: false,
         };
         // Preenche com a configuração local já salva (token mascarado).
         if let Some(config) = crate::notify::load_config(&data_folder()) {
@@ -442,6 +445,27 @@ impl App {
             data_folder().display()
         ));
         app.os_list_all();
+        // Rascunho de OS preservado antes do reinício automático pós-
+        // atualização: restaura o texto e apaga o arquivo temporário.
+        if let Some(draft) = os_store::take_draft(&data_folder()) {
+            if !draft.is_empty() {
+                app.os_customer = draft.customer;
+                app.os_phone = draft.phone;
+                app.os_kind = draft.kind;
+                app.os_code = draft.code;
+                app.os_serial = draft.serial;
+                app.os_description = draft.description;
+                app.os_defect = draft.defect;
+                app.os_service = draft.service;
+                app.os_value = draft.value;
+                app.os_status = draft.status;
+                app.os_notes = draft.notes;
+                app.os_search_text = draft.search;
+                app.os_stats_key = Default::default();
+                app.refresh_os_panel();
+                app.log("Formulário de OS restaurado após a atualização automática.");
+            }
+        }
         app
     }
 
@@ -962,24 +986,79 @@ impl App {
         });
     }
 
-    /// Reinicia o programa já na versão instalada automaticamente. Só é
-    /// chamado pelo botão do banner, com o programa ocioso.
-    fn restart_now(&mut self, ctx: &egui::Context) {
-        match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
-            Ok(_) => ctx.send_viewport_cmd(ViewportCommand::Close),
-            Err(e) => {
-                self.log(&format!("ERRO ao reiniciar: {e}"));
-                self.dialogs.push_back(Dialog::info(
-                    "Atualização",
-                    "Não consegui reiniciar sozinho. Feche e abra o programa para usar a nova versão.",
-                ));
-            }
+    fn os_draft(&self) -> os_store::OsDraft {
+        os_store::OsDraft {
+            customer: self.os_customer.clone(),
+            phone: self.os_phone.clone(),
+            kind: self.os_kind,
+            code: self.os_code.clone(),
+            serial: self.os_serial.clone(),
+            description: self.os_description.clone(),
+            defect: self.os_defect.clone(),
+            service: self.os_service.clone(),
+            value: self.os_value.clone(),
+            status: self.os_status,
+            notes: self.os_notes.clone(),
+            search: self.os_search_text.clone(),
         }
     }
 
-    /// Banner da atualização automática já instalada: avisa e oferece
-    /// reiniciar agora ou depois (a nova versão vale ao reiniciar).
-    fn update_banner_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// Reinicia sozinho, sem confirmação e de forma discreta, já na versão
+    /// instalada. Nunca no meio de operação/limpeza nem com diálogo de
+    /// segurança aberto: nesses casos aguarda ficar ocioso. Formulário de
+    /// OS não salvo é preservado em arquivo local e restaurado ao reabrir;
+    /// se não der para preservar, o reinício aguarda.
+    fn maybe_restart_after_update(&mut self, ctx: &egui::Context) {
+        if self.update_restart_blocked {
+            return;
+        }
+        let Some(tag) = self.installed_update.clone() else {
+            return;
+        };
+        let draft = self.os_draft();
+        let unsaved = !draft.is_empty();
+        let mut preserved = !unsaved;
+        if unsaved && !self.state.busy && self.dialogs.is_empty() {
+            match os_store::save_draft(&data_folder(), &draft) {
+                Ok(()) => preserved = true,
+                Err(e) => {
+                    self.update_restart_blocked = true;
+                    self.log(&format!(
+                        "Atualização {tag} instalada; reinício adiado porque não consegui preservar o formulário de OS: {e}"
+                    ));
+                }
+            }
+        }
+        match update::decide_restart(
+            self.state.busy,
+            !self.dialogs.is_empty(),
+            unsaved,
+            preserved,
+        ) {
+            RestartDecision::RestartNow => {
+                self.log(&format!(
+                    "Atualizado para {tag}. Reiniciando automaticamente..."
+                ));
+                self.installed_update = None;
+                match std::env::current_exe()
+                    .and_then(|exe| std::process::Command::new(exe).spawn())
+                {
+                    Ok(_) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Err(e) => {
+                        self.log(&format!("ERRO ao reiniciar automaticamente: {e}"));
+                        self.update_restart_blocked = true;
+                        self.update_restart_blocked = false;
+                        self.installed_update = Some(tag);
+                    }
+                }
+            }
+            RestartDecision::WaitUntilIdle | RestartDecision::WaitForUnsavedForm => {}
+        }
+    }
+
+    /// Banner discreto só enquanto o reinício automático aguarda o
+    /// programa ficar ocioso (sem botão: ele reinicia sozinho).
+    fn update_banner_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let Some(tag) = self.installed_update.clone() else {
             return;
         };
@@ -989,21 +1068,13 @@ impl App {
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Atualizado para {tag}. Reinicie o programa para usar a nova versão."
-                        ))
-                        .strong()
-                        .color(INK),
-                    );
-                    if primary_button(ui, "Reiniciar agora", !self.state.busy) {
-                        self.restart_now(ctx);
-                    }
-                    if secondary_button(ui, "Depois", true) {
-                        self.installed_update = None;
-                    }
-                });
+                ui.label(
+                    RichText::new(format!(
+                        "Atualizado para {tag}. O programa reinicia sozinho ao ficar ocioso."
+                    ))
+                    .strong()
+                    .color(INK),
+                );
             });
         ui.add_space(12.0);
     }
@@ -1510,17 +1581,11 @@ impl App {
                     Ok(tag) => {
                         self.log(&format!("Atualizado para {tag}."));
                         self.update_schedule.mark_installed(&tag);
-                        if automatic {
-                            // Banner com "Reiniciar agora"/"Depois".
-                            self.installed_update = Some(tag);
-                        } else {
-                            self.dialogs.push_back(Dialog::info(
-                                "Atualização",
-                                format!(
-                                    "Atualizado para {tag}. Feche e abra o programa para usar a nova versão."
-                                ),
-                            ));
-                        }
+                        // Reinicia sozinho, sem confirmação, assim que
+                        // ocioso (automática e manual).
+                        let _ = automatic;
+                        self.update_restart_blocked = false;
+                        self.installed_update = Some(tag);
                     }
                     Err(e) => {
                         if automatic {
@@ -2335,6 +2400,7 @@ impl eframe::App for App {
         // separada; versão nova instala sozinha quando ocioso.
         self.maybe_auto_check();
         self.maybe_install_pending();
+        self.maybe_restart_after_update(ctx);
         if ctx.input(|i| i.viewport().close_requested())
             && self.state.busy
             && !self.close_after_done

@@ -23,7 +23,7 @@ use crate::os_store::{
     self, Customer, DeviceKind, NewDevice, NewServiceOrder, OrderStatus, Printer,
 };
 use crate::service::{self, DeviceEntry, OperationResult};
-use crate::update::{self, AutoUpdateDecision, AutoUpdateSchedule, Release};
+use crate::update::{self, AutoUpdateDecision, AutoUpdateSchedule, Release, RestartDecision};
 use std::ffi::OsStr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -923,6 +923,9 @@ struct App {
     opened_at: Instant,
     update_schedule: AutoUpdateSchedule,
     pending_auto_update: Option<Release>,
+    /// Tag instalada aguardando ficar ocioso para reiniciar sozinho.
+    installed_update: Option<String>,
+    update_restart_blocked: bool,
     /// Evita reentrada do timer durante diálogos modais (MessageBox).
     polling: bool,
 }
@@ -1975,6 +1978,38 @@ impl App {
         }
         self.refresh_os_panel();
         self.os_list_all();
+        // Rascunho de OS preservado antes do reinício automático.
+        if let Some(draft) = os_store::take_draft(&data_folder()) {
+            if !draft.is_empty() {
+                set_text(self.c.os_customer, &draft.customer);
+                set_text(self.c.os_phone, &draft.phone);
+                combo_set_sel(
+                    self.c.os_kind,
+                    match draft.kind {
+                        DeviceKind::Impressora => 0,
+                        DeviceKind::Computador => 1,
+                        DeviceKind::Outro => 2,
+                    },
+                );
+                set_text(self.c.os_code, &draft.code);
+                set_text(self.c.os_serial, &draft.serial);
+                set_text(self.c.os_description, &draft.description);
+                set_text(self.c.os_defect, &draft.defect);
+                set_text(self.c.os_service, &draft.service);
+                set_text(self.c.os_value, &draft.value);
+                combo_set_sel(
+                    self.c.os_status,
+                    match draft.status {
+                        OrderStatus::Aberta => 0,
+                        OrderStatus::Concluida => 1,
+                        OrderStatus::Entregue => 2,
+                    },
+                );
+                set_text(self.c.os_notes, &draft.notes);
+                set_text(self.c.os_search_text, &draft.search);
+                self.refresh_os_panel();
+            }
+        }
         self.show_tab(0);
     }
 
@@ -3069,31 +3104,68 @@ impl App {
         });
     }
 
-    /// Depois da instalação automática: avisa e oferece reiniciar agora.
-    fn offer_restart(&mut self, tag: &str) {
-        let restart = msgbox(
-            self.hwnd,
-            &format!(
-                "Atualizado automaticamente para {tag}.\n\nReiniciar o programa agora para usar a nova versão?"
-            ),
-            "Atualização",
-            MB_YESNO | MB_ICONINFORMATION,
-        ) == IDYES;
-        if restart {
-            match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
-                Ok(_) => unsafe {
-                    DestroyWindow(self.hwnd);
-                },
+    fn os_draft(&self) -> os_store::OsDraft {
+        os_store::OsDraft {
+            customer: get_text(self.c.os_customer),
+            phone: get_text(self.c.os_phone),
+            kind: self.selected_os_kind(),
+            code: get_text(self.c.os_code),
+            serial: get_text(self.c.os_serial),
+            description: get_text(self.c.os_description),
+            defect: get_text(self.c.os_defect),
+            service: get_text(self.c.os_service),
+            value: get_text(self.c.os_value),
+            status: self.selected_os_status(),
+            notes: get_text(self.c.os_notes),
+            search: get_text(self.c.os_search_text),
+        }
+    }
+
+    /// Reinicia sozinho, sem confirmação, já na versão instalada. Nunca no
+    /// meio de operação nem durante diálogo modal: aguarda ficar ocioso.
+    /// Formulário de OS não salvo é preservado e restaurado ao reabrir.
+    fn maybe_restart_after_update(&mut self) {
+        if self.update_restart_blocked {
+            return;
+        }
+        let Some(tag) = self.installed_update.clone() else {
+            return;
+        };
+        let draft = self.os_draft();
+        let unsaved = !draft.is_empty();
+        let mut preserved = !unsaved;
+        if unsaved && !self.state.busy {
+            match os_store::save_draft(&data_folder(), &draft) {
+                Ok(()) => preserved = true,
                 Err(e) => {
-                    self.log(&format!("ERRO ao reiniciar: {e}"));
-                    msgbox(
-                        self.hwnd,
-                        "Não consegui reiniciar sozinho. Feche e abra o programa para usar a nova versão.",
-                        "Atualização",
-                        MB_OK | MB_ICONWARNING,
-                    );
+                    self.update_restart_blocked = true;
+                    self.log(&format!(
+                        "Atualização {tag} instalada; reinício adiado porque não consegui preservar o formulário de OS: {e}"
+                    ));
                 }
             }
+        }
+        // Diálogo modal bloqueia o timer, então aqui não há diálogo aberto.
+        match update::decide_restart(self.state.busy, false, unsaved, preserved) {
+            RestartDecision::RestartNow => {
+                self.log(&format!(
+                    "Atualizado para {tag}. Reiniciando automaticamente..."
+                ));
+                self.installed_update = None;
+                match std::env::current_exe()
+                    .and_then(|exe| std::process::Command::new(exe).spawn())
+                {
+                    Ok(_) => unsafe {
+                        DestroyWindow(self.hwnd);
+                    },
+                    Err(e) => {
+                        self.log(&format!("ERRO ao reiniciar automaticamente: {e}"));
+                        self.update_restart_blocked = true;
+                        self.installed_update = Some(tag);
+                    }
+                }
+            }
+            RestartDecision::WaitUntilIdle | RestartDecision::WaitForUnsavedForm => {}
         }
     }
 
@@ -3305,18 +3377,10 @@ impl App {
                     self.log(&format!("Atualizado para {tag}."));
                     self.update_schedule.mark_installed(&tag);
                     self.end_busy();
-                    if automatic {
-                        self.offer_restart(&tag);
-                    } else {
-                        msgbox(
-                                self.hwnd,
-                                &format!(
-                                    "Atualizado para {tag}. Feche e abra o programa para usar a nova versão."
-                                ),
-                                "Atualização",
-                                MB_OK | MB_ICONINFORMATION,
-                            );
-                    }
+                    // Reinicia sozinho, sem confirmação, ao ficar ocioso.
+                    let _ = automatic;
+                    self.update_restart_blocked = false;
+                    self.installed_update = Some(tag);
                 }
                 Err(e) => {
                     if automatic {
@@ -3348,6 +3412,7 @@ impl App {
         // instala sozinha assim que o programa ficar ocioso.
         self.maybe_auto_check();
         self.maybe_install_pending();
+        self.maybe_restart_after_update();
         while let Ok(event) = self.rx.try_recv() {
             self.handle_event(event);
             if self.close_after_done && !self.state.busy {
@@ -3746,6 +3811,8 @@ pub fn run() -> Result<(), String> {
             opened_at: Instant::now(),
             update_schedule: AutoUpdateSchedule::new(),
             pending_auto_update: None,
+            installed_update: None,
+            update_restart_blocked: false,
             polling: false,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
